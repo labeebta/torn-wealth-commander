@@ -1024,17 +1024,30 @@ class SmartFlightTests(unittest.TestCase):
         }
         self.assertEqual(torn_client.extract_travel_capacity(inbound_full), 13)
 
-        # 5. Fallback to perks (v2 live wording + Airstrip lock) when travelinventory is missing
-        perks_war = {"perks": {"enhancer": ["+ 3 travel items (Large Suitcase)"], "faction": []}}
-        self.assertEqual(torn_client.extract_travel_capacity(perks_war), 13)
+        # 5. Fallback to perks (v2 live wording; only add +5 Airstrip bonus when Airstrip perk is present)
+        perks_war_no_airstrip = {"perks": {"enhancer": ["+ 3 travel items (Large Suitcase)"], "faction": [], "property": []}}
+        self.assertEqual(torn_client.extract_travel_capacity(perks_war_no_airstrip), 8)
+        perks_war_airstrip = {
+            "perks": {
+                "enhancer": ["+ 3 travel items (Large Suitcase)"],
+                "faction": [],
+                "property": ["+ Access to airstrip"],
+            }
+        }
+        self.assertEqual(torn_client.extract_travel_capacity(perks_war_airstrip), 13)
         perks_normal = {
             "perks": {
                 "enhancer": ["+ 3 travel items (Large Suitcase)"],
                 "faction": ["+ 6 travel item capacity"],
+                "property": ["+ Access to airstrip"],
             }
         }
         self.assertEqual(torn_client.extract_travel_capacity(perks_normal), 19)
-        perks_v1 = {"faction_perks": ["+ 6 travel items"], "item_perks": ["+ 3 travel items (Large Suitcase)"]}
+        perks_v1 = {
+            "faction_perks": ["+ 6 travel items"],
+            "item_perks": ["+ 3 travel items (Large Suitcase)"],
+            "property_perks": ["- 30% travel time (Airstrip)"],
+        }
         self.assertEqual(torn_client.extract_travel_capacity(perks_v1), 19)
 
         # 6. Final fallback to config.TRAVEL_CAPACITY when empty
@@ -1061,8 +1074,9 @@ class SmartFlightTests(unittest.TestCase):
         sess.get.side_effect = [r_err, r_ok, r_oc]
         tc = torn_client.TornClient(api_key="dummy_key", session=sess)
         prof = tc.fetch_account_profile(include_faction=False)
-        self.assertEqual(prof["travel_capacity"], 13)
-        self.assertEqual(prof["travel"]["travel_capacity"], 13)
+        self.assertEqual(prof["travel_capacity"], 8)
+        self.assertEqual(prof["travel"]["travel_capacity"], 8)
+        self.assertEqual(prof["travel_method"], "standard")
         self.assertIn("travelinventory", sess.get.call_args_list[0].kwargs["params"]["selections"])
         self.assertNotIn("travelinventory", sess.get.call_args_list[1].kwargs["params"]["selections"])
 

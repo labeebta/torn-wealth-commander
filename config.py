@@ -10,6 +10,40 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
+def _parse_hour_env(name: str, default: int) -> int:
+    """Parse an integer hour (0-23) from environment variable with safe fallback."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return val if 0 <= val <= 23 else default
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean toggle from environment variable with safe fallback."""
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _parse_mode_env(name: str, default: str = "auto") -> str:
+    """Parse a tri-state feature mode ('auto', 'true', 'false') from environment."""
+    raw = os.getenv(name, "").strip().lower()
+    if raw in ("auto", "true", "false", "1", "0", "yes", "no", "on", "off"):
+        if raw in ("1", "yes", "on"):
+            return "true"
+        if raw in ("0", "no", "off"):
+            return "false"
+        return raw
+    return default
+
+
+BACHELOR_OF_HISTORY_COURSE_ID: int = 21
+
 # Environment credentials (loaded from .env)
 TORN_API_KEY: str = os.getenv("TORN_API_KEY", "").strip()
 DISCORD_WEBHOOK_URL: str = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
@@ -161,8 +195,14 @@ TRAVEL_TIME_MINUTES_AIRSTRIP: dict[str, int] = {
     "uae": 180,
     "sou": 197,
 }
+TRAVEL_TIME_MINUTES_WLT: dict[str, int] = {
+    k: max(1, int(round(v * 0.50))) for k, v in TRAVEL_TIME_MINUTES_STANDARD.items()
+}
+TRAVEL_TIME_MINUTES_BUSINESS: dict[str, int] = {
+    k: max(1, int(round(v * 0.30))) for k, v in TRAVEL_TIME_MINUTES_STANDARD.items()
+}
 
-TRAVEL_METHOD: str = "airstrip"
+TRAVEL_METHOD: str = os.getenv("TRAVEL_METHOD", "auto").strip().lower() or "auto"
 TRAVEL_CAPACITY: int = 13  # Safe fallback (war mode); overridden dynamically via travelinventory / perks
 TRAVEL_CAPACITY_STANDARD_MAX: int = 19  # Legacy constant kept for compatibility
 TRAVEL_ROUNDTRIP_MINUTES_STANDARD: dict[str, int] = {
@@ -171,8 +211,23 @@ TRAVEL_ROUNDTRIP_MINUTES_STANDARD: dict[str, int] = {
 TRAVEL_ROUNDTRIP_MINUTES_AIRSTRIP: dict[str, int] = {
     k: v * 2 for k, v in TRAVEL_TIME_MINUTES_AIRSTRIP.items()
 }
-SLEEP_CURFEW_START_HOUR: int = 23         # 11:00 PM local time
-SLEEP_CURFEW_END_HOUR: int = 6            # 6:00 AM local time
+TRAVEL_ROUNDTRIP_MINUTES_WLT: dict[str, int] = {
+    k: v * 2 for k, v in TRAVEL_TIME_MINUTES_WLT.items()
+}
+TRAVEL_ROUNDTRIP_MINUTES_BUSINESS: dict[str, int] = {
+    k: v * 2 for k, v in TRAVEL_TIME_MINUTES_BUSINESS.items()
+}
+
+# Progression-aware feature modes ('auto', 'true', 'false') and toggles
+MUSEUM_MODE: str = _parse_mode_env("MUSEUM_MODE", "auto")
+BAZAAR_MODE: str = _parse_mode_env("BAZAAR_MODE", "auto")
+DISPLAY_CASE_MODE: str = _parse_mode_env("DISPLAY_CASE_MODE", "auto")
+ENABLE_DISPLAY_CASE_ALERTS: bool = _parse_bool_env("ENABLE_DISPLAY_CASE_ALERTS", True)
+
+SLEEP_START_HOUR: int = _parse_hour_env("SLEEP_START_HOUR", 23)
+SLEEP_END_HOUR: int = _parse_hour_env("SLEEP_END_HOUR", 6)
+SLEEP_CURFEW_START_HOUR: int = SLEEP_START_HOUR
+SLEEP_CURFEW_END_HOUR: int = SLEEP_END_HOUR
 TRAVEL_TURNAROUND_BUFFER_MINUTES: int = 5 # Buffer for buying items & boarding return flight
 
 # Bank pre-maturity & Weekly report settings

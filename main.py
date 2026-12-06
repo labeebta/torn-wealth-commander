@@ -22,7 +22,7 @@ import liquidation_advisor
 import roi_advisor
 from discord_notifier import DiscordNotifier, _fmt_bar_warning_suffix, _fmt_curfew_suffix
 from local_state import LocalStateStore
-from torn_client import TornAPIError, TornClient
+from torn_client import TornAPIError, TornClient, detect_travel_method
 from yata_client import YataClient, recommend_abroad_buy, recommend_smart_flights
 
 
@@ -40,13 +40,18 @@ def _fmt_money(amount: int | float | None) -> str:
 
 
 def _fmt_cli_flight_profit(rec: dict[str, Any]) -> str:
-    """Format round-trip duration and strict Museum Set profit strings for CLI dashboard and dry-run."""
+    """Format round-trip duration and profit summary (Museum Set or Direct Resale) for CLI."""
     parts: list[str] = []
     if rec.get("roundtrip_minutes") is not None:
         parts.append(f"RT: {int(rec['roundtrip_minutes'])}m")
     if rec.get("est_unit_profit") is not None or rec.get("est_profit_per_trip") is not None:
+        label = (
+            "Direct Resale Est."
+            if str(rec.get("valuation_mode") or "") == "direct_resale"
+            else "Museum Set Est."
+        )
         parts.append(
-            f"Museum Set Est.: +{_fmt_money(rec.get('est_profit_per_trip'))}/trip "
+            f"{label}: +{_fmt_money(rec.get('est_profit_per_trip'))}/trip "
             f"({_fmt_money(rec.get('est_profit_per_minute'))}/min)"
         )
     return (" | " + " | ".join(parts)) if parts else ""
@@ -74,12 +79,40 @@ def _progress_bar(current: int, goal: int, width: int = 24) -> str:
     return f"[{'#' * filled}{'-' * (width - filled)}] {ratio * 100:.2f}%"
 
 
+def _get_profile_unlocks(profile: dict[str, Any] | None) -> dict[str, bool]:
+    """Read normalized unlock flags from profile, preserving all-True defaults for legacy mocks."""
+    unlocks = (profile or {}).get("unlocks") if isinstance(profile, dict) else None
+    if not isinstance(unlocks, dict):
+        return {"museum_unlocked": True, "has_bazaar": True, "has_display_case": True}
+    return {
+        "museum_unlocked": bool(unlocks.get("museum_unlocked", True)),
+        "has_bazaar": bool(unlocks.get("has_bazaar", True)),
+        "has_display_case": bool(unlocks.get("has_display_case", True)),
+    }
+
+
 def _detect_travel_method(profile: dict[str, Any] | None) -> str:
-    """Lock overseas flight duration calculations to configured Airstrip travel speed."""
-    del profile
-    if config.TRAVEL_METHOD.strip().lower() == "airstrip":
+    """Resolve travel speed tier from explicit config override or auto-detected Torn perks."""
+    cfg_norm = str(config.TRAVEL_METHOD or "auto").strip().lower()
+    if cfg_norm in ("standard", "airstrip", "wlt", "business", "business class", "bct"):
+        raw_method = cfg_norm
+    elif isinstance(profile, dict):
+        raw_method = str(
+            profile.get("travel_method")
+            or (profile.get("unlocks") or {}).get("travel_method")
+            or (profile.get("travel") or {}).get("detected_travel_method")
+            or detect_travel_method(profile, mode="auto")
+        ).strip().lower()
+    else:
+        raw_method = "standard"
+
+    if raw_method == "airstrip":
         return "Airstrip"
-    return str(config.TRAVEL_METHOD)
+    if raw_method in ("wlt", "private", "private jet"):
+        return "WLT"
+    if raw_method in ("business", "business class", "bct"):
+        return "Business"
+    return "Standard"
 
 
 def _detect_travel_capacity(profile: dict[str, Any] | None, travel_method: str | None = None) -> int:
@@ -160,7 +193,9 @@ def should_run_bazaar_poll(
     now_mono: float,
     profile: dict[str, Any] | None = None,
 ) -> bool:
-    """Return True every 3600s only when in Torn and outside fast-poll windows (deferred while traveling/abroad)."""
+    """Return True every 3600s only when Bazaar is owned, in Torn, and outside fast-poll windows."""
+    if not _get_profile_unlocks(profile)["has_bazaar"]:
+        return False
     if is_in_fast_poll_window(profile) or not _is_profile_in_torn(profile):
         return False
     if last_bazaar_poll is None:
@@ -173,7 +208,9 @@ def should_run_display_poll(
     profile: dict[str, Any] | None = None,
     now_dt: datetime | None = None,
 ) -> bool:
-    """Return True once per local calendar day at >=7:00 AM only when in Torn and outside fast-poll windows."""
+    """Return True once per local day at >=7 AM when Display Case & alerts are enabled and in Torn."""
+    if not _get_profile_unlocks(profile)["has_display_case"] or not config.ENABLE_DISPLAY_CASE_ALERTS:
+        return False
     if is_in_fast_poll_window(profile) or not _is_profile_in_torn(profile):
         return False
     return state_store.should_run_daily_display_check(
@@ -408,8 +445,11 @@ def render_dashboard(
         sup_note = " [SUPPRESSED: OC <= 4h]" if oc.get("suppress_overseas_alerts") else ""
         t_method = _detect_travel_method(profile)
         t_cap = _detect_travel_capacity(profile, t_method)
+        mode_lbl = (flight_recommendation or {}).get("mode_label") or (
+            "Museum Set Mode" if _get_profile_unlocks(profile)["museum_unlocked"] else "Direct Resale Mode — Museum Locked"
+        )
         lines.append(
-            f" YATA OVERSEAS STOCK ({fresh_cnt} fresh <=15m, {stale_cnt} stale filtered){sup_note} — Smart Flight [{t_method}, Cap {t_cap}]:"
+            f" YATA OVERSEAS STOCK ({fresh_cnt} fresh <=15m, {stale_cnt} stale filtered){sup_note} — {mode_lbl} [{t_method}, Cap {t_cap}]:"
         )
         if (flight_recommendation or {}).get("rw_banner"):
             lines.append(f"   * {flight_recommendation['rw_banner']}")
@@ -455,8 +495,14 @@ def render_dashboard(
     if market_errs:
         lines.append(f" Market Item Warnings: {len(market_errs)} item(s) failed to fetch.")
 
+    unlocks_dash = _get_profile_unlocks(profile)
+    allow_bazaar_dash = unlocks_dash["has_bazaar"]
+    allow_display_dash = unlocks_dash["has_display_case"] and config.ENABLE_DISPLAY_CASE_ALERTS
+
     next_baz_str = _fmt_duration(next_bazaar_in) if next_bazaar_in is not None else "N/A"
-    if bazaar_report is None:
+    if not allow_bazaar_dash:
+        bazaar_line = " Bazaar  : Disabled (No Bazaar detected / BAZAAR_MODE=false)"
+    elif bazaar_report is None:
         bazaar_line = f" Bazaar  : Pending | Next check in {next_baz_str}"
     elif not bazaar_report.get("ok"):
         bazaar_line = f" Bazaar  : Error — {bazaar_report.get('error')} | Next check in {next_baz_str}"
@@ -472,7 +518,14 @@ def render_dashboard(
         )
 
     next_disp_str = _fmt_duration(next_display_in) if next_display_in is not None else "N/A"
-    if display_report is None:
+    if not allow_display_dash:
+        disp_reason = (
+            "ENABLE_DISPLAY_CASE_ALERTS=false"
+            if unlocks_dash["has_display_case"]
+            else "No Display Case detected"
+        )
+        display_line = f" Display : Disabled ({disp_reason})"
+    elif display_report is None:
         display_line = f" Display : Pending | Next daily check in {next_disp_str}"
     elif not display_report.get("ok"):
         display_line = f" Display : Error — {display_report.get('error')} | Next check in {next_disp_str}"
@@ -482,7 +535,9 @@ def render_dashboard(
             f"{display_report.get('missing_count', 0)} owned item(s) missing | Next check in {next_disp_str}"
         )
 
-    if liquidation_report is None:
+    if not allow_bazaar_dash:
+        liq_line = " Liquidat: Disabled (No Bazaar detected — direct Item Market selling only)"
+    elif liquidation_report is None:
         liq_line = " Liquidat: Pending daily check"
     elif not liquidation_report.get("ok"):
         liq_line = f" Liquidat: Error — {liquidation_report.get('error')}"
@@ -562,6 +617,10 @@ def run_cycle(
 ]:
     """Execute one telemetry cycle, optionally running market/YATA, bazaar, display/liquidation, and weekly checks."""
     profile = torn_client.fetch_account_profile(include_faction=run_markets)
+    unlocks = _get_profile_unlocks(profile)
+    museum_unlocked = unlocks["museum_unlocked"]
+    allow_bazaar = unlocks["has_bazaar"]
+    allow_display = unlocks["has_display_case"] and bool(config.ENABLE_DISPLAY_CASE_ALERTS)
     bag_state: dict[str, Any] | None = None
 
     if send_alerts:
@@ -573,6 +632,11 @@ def run_cycle(
                 run_bazaar = True
             if not run_display and should_run_display_poll(state_store, profile):
                 run_display = True
+
+    if not allow_bazaar:
+        run_bazaar = False
+    if not allow_display:
+        run_display = False
 
     if run_markets or cached_market_data is None or cached_arbitrage_data is None or cached_yata_data is None:
         travel_method = _detect_travel_method(profile)
@@ -650,15 +714,22 @@ def run_cycle(
             oc_time_left_seconds=oc_time_left,
             rw_time_left_seconds=rw_time_left,
             rw_is_active=rw_is_active,
+            market_items=market_data.get("items") if isinstance(market_data, dict) else None,
             energy_bar=bars_obj.get("energy"),
             nerve_bar=bars_obj.get("nerve"),
             rw_opponent_name=rw_obj.get("rw_opponent_name"),
             rw_start_ts=rw_obj.get("rw_start_ts") or rw_obj.get("start"),
             rw_is_upcoming=rw_is_upcoming,
+            museum_unlocked=museum_unlocked,
+            has_bazaar=allow_bazaar,
         )
-        ready_museum_sets = arbitrage.calculate_ready_museum_sets(
-            owned_counts,
-            arbitrage_data.get("point_price"),
+        ready_museum_sets = (
+            arbitrage.calculate_ready_museum_sets(
+                owned_counts,
+                arbitrage_data.get("point_price"),
+            )
+            if museum_unlocked
+            else None
         )
 
         did_market_scan = True
@@ -737,6 +808,9 @@ def run_cycle(
             owned_counts=owned_counts,
             points_market_price=arbitrage_data.get("point_price") if isinstance(arbitrage_data, dict) else None,
             travel_capacity=eff_cap,
+            market_items=market_data.get("items") if isinstance(market_data, dict) else None,
+            museum_unlocked=museum_unlocked,
+            has_bazaar=allow_bazaar,
         )
 
     if bag_state is None:
@@ -757,7 +831,7 @@ def run_cycle(
         display_report = display_collector.run_display_case_check(torn_client)
         if display_report.get("ok") and display_report.get("empty_blood_bags") is not None:
             bag_state = state_store.sync_empty_blood_bags_from_api(display_report["empty_blood_bags"])
-        if display_report.get("ok"):
+        if display_report.get("ok") and allow_bazaar:
             liquidation_report = liquidation_advisor.run_liquidation_check(
                 torn_client,
                 display_report.get("inventory_items") or [],
@@ -765,12 +839,16 @@ def run_cycle(
             )
             if send_alerts:
                 state_store.mark_daily_display_ran()
+        elif display_report.get("ok"):
+            liquidation_report = None
+            if send_alerts:
+                state_store.mark_daily_display_ran()
         else:
-            liquidation_report = cached_liquidation_report
+            liquidation_report = cached_liquidation_report if allow_bazaar else None
         cycle_mode = f"{cycle_mode}+DISPLAY"
     else:
-        display_report = cached_display_report
-        liquidation_report = cached_liquidation_report
+        display_report = cached_display_report if allow_display else None
+        liquidation_report = cached_liquidation_report if allow_bazaar else None
 
     weekly_report: dict[str, Any] | None = None
     if run_weekly:
@@ -815,8 +893,8 @@ def run_cycle(
     return_prep_ctx: dict[str, Any] | None = None
     if is_inbound_prelanding:
         return_prep_ctx = {
-            "pending_daily_display": state_store.should_run_daily_display_check(),
-            "pending_bazaar": (
+            "pending_daily_display": allow_display and state_store.should_run_daily_display_check(),
+            "pending_bazaar": allow_bazaar and (
                 bazaar_poll_mono is None
                 or (time.monotonic() - bazaar_poll_mono) >= config.BAZAAR_POLL_SECONDS
             ),
@@ -960,11 +1038,28 @@ def run_dry_run(no_discord: bool = False) -> int:
         print(f"[DRY-RUN] FAIL — Torn API error: {exc}", file=sys.stderr)
         return 1
 
+    unlocks = _get_profile_unlocks(profile)
+    allow_bazaar = unlocks["has_bazaar"]
+    allow_display = unlocks["has_display_case"] and bool(config.ENABLE_DISPLAY_CASE_ALERTS)
+    curfew_lbl = (
+        "disabled"
+        if config.SLEEP_START_HOUR == config.SLEEP_END_HOUR
+        else f"{config.SLEEP_START_HOUR:02d}:00-{config.SLEEP_END_HOUR:02d}:00"
+    )
+    print(
+        "[DRY-RUN] Account Unlocks & Progression: "
+        f"museum_unlocked={unlocks['museum_unlocked']} (mode={config.MUSEUM_MODE}) | "
+        f"has_bazaar={unlocks['has_bazaar']} (mode={config.BAZAAR_MODE}) | "
+        f"has_display_case={unlocks['has_display_case']} (mode={config.DISPLAY_CASE_MODE}, "
+        f"alerts={'on' if config.ENABLE_DISPLAY_CASE_ALERTS else 'off'}) | "
+        f"travel={_detect_travel_method(profile)} | curfew={curfew_lbl}"
+    )
+
     oc = profile.get("organized_crime") or {}
     oc_ok = bool(oc.get("ok"))
-    bazaar_ok = bool(bazaar_report and bazaar_report.get("ok"))
-    display_ok = bool(display_report and display_report.get("ok"))
-    liquidation_ok = bool(liquidation_report and liquidation_report.get("ok"))
+    bazaar_ok = True if not allow_bazaar else bool(bazaar_report and bazaar_report.get("ok"))
+    display_ok = True if not allow_display else bool(display_report and display_report.get("ok"))
+    liquidation_ok = True if not allow_bazaar else bool(liquidation_report and liquidation_report.get("ok"))
     stocks_summary = (_market_data or {}).get("stocks_summary") if isinstance(_market_data, dict) else None
     stocks_ok = bool(stocks_summary and stocks_summary.get("ok"))
     bank_rates = (_market_data or {}).get("bank_rates") if isinstance(_market_data, dict) else None
@@ -1003,7 +1098,8 @@ def run_dry_run(no_discord: bool = False) -> int:
         skipped_cnt = len(flight_rec.get("skipped_surplus") or [])
         cap_val = int(flight_rec.get("travel_capacity") or config.TRAVEL_CAPACITY)
         print(
-            f"[DRY-RUN] Smart Flight Recommendation (mode={flight_rec.get('valuation_mode')}, "
+            f"[DRY-RUN] Smart Flight Recommendation ({flight_rec.get('mode_label', 'Museum Set Mode')}, "
+            f"mode={flight_rec.get('valuation_mode')}, "
             f"inventory_aware={flight_rec.get('inventory_aware')}, "
             f"cap={cap_val}, surplus_cap={flight_rec.get('surplus_cap')}, skipped_surplus={skipped_cnt}):"
         )
@@ -1077,7 +1173,9 @@ def run_dry_run(no_discord: bool = False) -> int:
             f"Liquid Cash: {_fmt_money(weekly_report.get('total_tracked_cash'))} | ETA: {weekly_report.get('eta_date')}"
         )
 
-    if display_ok and display_report is not None:
+    if not allow_display:
+        print("[DRY-RUN] Display Case Collector: Skipped (Display Case unowned or ENABLE_DISPLAY_CASE_ALERTS=false).")
+    elif display_ok and display_report is not None:
         missing_list = display_report.get("missing_items") or []
         print(
             f"[DRY-RUN] Display Case Collector: {display_report.get('total_display_unique')} displayed | "
@@ -1092,7 +1190,9 @@ def run_dry_run(no_discord: bool = False) -> int:
     else:
         print(f"[DRY-RUN] Display Case Check Error: {display_report.get('error') if display_report else 'Unknown'}")
 
-    if liquidation_ok and liquidation_report is not None:
+    if not allow_bazaar:
+        print("[DRY-RUN] Liquidation Advisor: Skipped (No Bazaar detected / BAZAAR_MODE=false).")
+    elif liquidation_ok and liquidation_report is not None:
         batch_items = liquidation_report.get("batch_items") or []
         print(
             f"[DRY-RUN] Liquidation Advisor (catalog={liquidation_report.get('catalog_count')} items, "
@@ -1127,7 +1227,9 @@ def run_dry_run(no_discord: bool = False) -> int:
     else:
         print(f"[DRY-RUN] Liquidation Advisor Error: {liquidation_report.get('error') if liquidation_report else 'Unknown'}")
 
-    if bazaar_ok and bazaar_report is not None:
+    if not allow_bazaar:
+        print("[DRY-RUN] Bazaar Price Recommendations: Skipped (No Bazaar detected / BAZAAR_MODE=false).")
+    elif bazaar_ok and bazaar_report is not None:
         flagged = bazaar_report.get("flagged") or []
         print(
             f"[DRY-RUN] Bazaar Price Recommendations "
@@ -1195,8 +1297,10 @@ def run_dry_run(no_discord: bool = False) -> int:
     print(
         "[DRY-RUN] Summary: "
         f"env=PASS | torn_api=PASS | organized_crime={'PASS' if oc_ok else 'FAIL'} | "
-        f"bazaar={'PASS' if bazaar_ok else 'FAIL'} | display_check={'PASS' if display_ok else 'FAIL'} | "
-        f"liquidation={'PASS' if liquidation_ok else 'FAIL'} | stocks={'PASS' if stocks_ok else 'FAIL'} | "
+        f"bazaar={'SKIPPED' if not allow_bazaar else ('PASS' if bazaar_ok else 'FAIL')} | "
+        f"display_check={'SKIPPED' if not allow_display else ('PASS' if display_ok else 'FAIL')} | "
+        f"liquidation={'SKIPPED' if not allow_bazaar else ('PASS' if liquidation_ok else 'FAIL')} | "
+        f"stocks={'PASS' if stocks_ok else 'FAIL'} | "
         f"bank_rates={'PASS' if bank_rates_ok else 'FAIL'} | attack_intel={'PASS' if attack_intel_ok else 'FAIL'} | "
         f"snapshot={'PASS' if snapshot_ok else 'FAIL'} | yata_api={'PASS' if yata_ok else 'FAIL'} | "
         f"discord_embed={'SKIPPED' if no_discord else ('PASS' if discord_ok else 'FAIL')}"

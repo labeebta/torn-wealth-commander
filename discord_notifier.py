@@ -69,7 +69,7 @@ def _fmt_bar_warning_suffix(flight: dict[str, Any]) -> str:
 
 
 def _fmt_flight_profit_summary(flight: dict[str, Any], bold: bool = False) -> str:
-    """Format round-trip duration and strict Museum Points-only profit summary."""
+    """Format round-trip duration and profit summary (Museum Set Points or Direct Resale)."""
     parts: list[str] = []
     rt_mins = flight.get("roundtrip_minutes")
     if rt_mins is not None:
@@ -77,10 +77,15 @@ def _fmt_flight_profit_summary(flight: dict[str, Any], bold: bool = False) -> st
     if flight.get("est_unit_profit") is not None or flight.get("est_profit_per_trip") is not None:
         trip_p = flight.get("est_profit_per_trip")
         ppm = flight.get("est_profit_per_minute")
+        val_label = (
+            "Direct Resale Est."
+            if str(flight.get("valuation_mode") or "") == "direct_resale"
+            else "Museum Set Est."
+        )
         trip_part = (
-            f"Museum Set Est.: **+{_fmt_money(trip_p)}/trip**"
+            f"{val_label}: **+{_fmt_money(trip_p)}/trip**"
             if (bold and trip_p is not None)
-            else (f"Museum Set Est.: +{_fmt_money(trip_p)}/trip" if trip_p is not None else "Museum Set Est.")
+            else (f"{val_label}: +{_fmt_money(trip_p)}/trip" if trip_p is not None else val_label)
         )
         ppm_part = (
             f" (**{_fmt_money(ppm)}/min**)"
@@ -141,8 +146,13 @@ def _build_abroad_buy_lines(
         if in_stock:
             top_buy = in_stock[0]
             owned_part = f" | You own: **{top_buy['owned']}**" if top_buy.get("owned") is not None else ""
+            val_label = (
+                "Direct Resale Est."
+                if str(top_buy.get("valuation_mode") or rec.get("valuation_mode") or "") == "direct_resale"
+                else "Museum Set Est."
+            )
             museum_part = (
-                f" | Museum Set Est.: +{_fmt_money(top_buy.get('est_profit_per_trip'))}/trip"
+                f" | {val_label}: +{_fmt_money(top_buy.get('est_profit_per_trip'))}/trip"
                 if top_buy.get("est_profit_per_trip") is not None
                 else ""
             )
@@ -155,8 +165,9 @@ def _build_abroad_buy_lines(
         if out_of_stock:
             tick = rec.get("next_restock_tick") or yata_client.get_next_restock_tick()
             tick_str = f"Next restock tick at {tick['next_tick_str']} (in {tick['minutes_until']}m)"
+            item_noun = "items" if str(rec.get("valuation_mode") or "") == "direct_resale" else "Museum items"
             if rec.get("all_out_of_stock"):
-                lines.append(f"All Museum items out of stock — {tick_str} (wait for tick or fly home)")
+                lines.append(f"All {item_noun} out of stock — {tick_str} (wait for tick or fly home)")
             else:
                 oos_names = ", ".join(str(it["name"]) for it in out_of_stock)
                 lines.append(f"Out of stock: {oos_names} — {tick_str}")
@@ -445,7 +456,17 @@ class DiscordNotifier:
             if top_pick.get("cash_to_carry") is not None
             else int(int(top_pick.get("cost") or 0) * cap)
         )
+        is_direct = str(flight_rec.get("valuation_mode") or "") == "direct_resale"
+        mode_label = flight_rec.get("mode_label") or (
+            "Direct Resale Mode — Museum Locked" if is_direct else "Museum Set Mode"
+        )
+        fee_note = (
+            " *(0% Bazaar)*"
+            if (is_direct and flight_rec.get("has_bazaar", True))
+            else (" *(-5% Item Market fee)*" if is_direct else "")
+        )
         lines = [
+            f"*{mode_label}{fee_note}*",
             f"**#1 Recommended Flight: {top_pick['country_name']}**",
             (
                 f"-> **{top_pick['name']}** ({owned_label}){top_profit_str} | "
@@ -884,6 +905,11 @@ class DiscordNotifier:
         status_obj = (profile.get("profile") or {}).get("status") or {}
         status_state = str(status_obj.get("state") or "")
         hospital = profile.get("hospital") or {}
+        unlocks = profile.get("unlocks") or {}
+        museum_unlocked = bool(unlocks.get("museum_unlocked", True))
+        has_bazaar = bool(unlocks.get("has_bazaar", True))
+        has_display_case = bool(unlocks.get("has_display_case", True))
+        display_alerts_enabled = has_display_case and bool(config.ENABLE_DISPLAY_CASE_ALERTS)
 
         # 0. URGENT: Hospital Exit Countdown (15m / 3m / 30s), once per stay (status.until)
         if status_state.strip().lower() == "hospital":
@@ -1331,8 +1357,8 @@ class DiscordNotifier:
                 if ok:
                     sent.append("low_empty_blood_bags")
 
-        # 7. STANDARD: Profitable Museum Set arbitrage (> $15,000 net profit, only in Torn)
-        if is_in_torn:
+        # 7. STANDARD: Profitable Museum Set arbitrage (> $15,000 net profit, only in Torn & when Museum unlocked)
+        if is_in_torn and museum_unlocked:
             for set_key in ("plushie_set", "flower_set"):
                 set_info = (arbitrage_data.get("sets") or {}).get(set_key) or {}
                 if set_info.get("is_profitable"):
@@ -1470,23 +1496,23 @@ class DiscordNotifier:
                     if ok:
                         sent.append("education_finished")
 
-        # 9. STANDARD: Hourly Bazaar Price Monitor (only in Torn & when >=1 item needs LOWER or RAISE)
-        if is_in_torn and bazaar_report is not None and bazaar_report.get("flagged"):
+        # 9. STANDARD: Hourly Bazaar Price Monitor (only in Torn, has Bazaar, & >=1 item needs LOWER or RAISE)
+        if is_in_torn and has_bazaar and bazaar_report is not None and bazaar_report.get("flagged"):
             if self.send_bazaar_reprice_alert(bazaar_report):
                 sent.append("bazaar_reprice")
 
-        # 10. STANDARD: Daily Display Case Collector Check (items owned in inventory with 0 in Display Case)
-        if display_report is not None and display_report.get("missing_count", 0) > 0:
+        # 10. STANDARD: Daily Display Case Collector Check (gated on Display Case ownership & toggle)
+        if display_alerts_enabled and display_report is not None and display_report.get("missing_count", 0) > 0:
             if self.send_display_case_alert(display_report):
                 sent.append("display_case_collector")
 
-        # 11. STANDARD: Daily Inventory Liquidation Advisor (Cars + unused >= $100k stacks)
-        if liquidation_report is not None and liquidation_report.get("candidate_count", 0) > 0:
+        # 11. STANDARD: Daily Inventory Liquidation Advisor (gated on Bazaar ownership)
+        if has_bazaar and liquidation_report is not None and liquidation_report.get("candidate_count", 0) > 0:
             if self.send_liquidation_alert(liquidation_report):
                 sent.append("liquidation_advisor")
 
-        # 12. STANDARD: Complete Museum Sets Ready to Convert (12h cooldown, only in Torn)
-        if is_in_torn and ready_museum_sets is not None and ready_museum_sets.get("has_ready_sets"):
+        # 12. STANDARD: Complete Museum Sets Ready to Convert (12h cooldown, only in Torn & when Museum unlocked)
+        if is_in_torn and museum_unlocked and ready_museum_sets is not None and ready_museum_sets.get("has_ready_sets"):
             if self.send_museum_sets_ready_alert(ready_museum_sets):
                 sent.append("museum_sets_ready")
 

@@ -48,6 +48,19 @@ Automated Torn City wealth, travel, war, and survival companion with Discord web
 - **`FFSCOUTER_API_KEY`:** Register a minimal **Custom** Torn API key on [ffscouter.com](https://ffscouter.com) and paste that same key into `FFSCOUTER_API_KEY=`.
 - **`TORNSTATS_API_KEY`:** Link a Limited Torn API key on [tornstats.com](https://www.tornstats.com), then open TornStats **Settings** and copy your native `TS_...` key into `TORNSTATS_API_KEY=`.
 
+### Optional Progression & Schedule Customization (30-Second Tuning)
+Leave these unset (or at defaults) for standard Museum + Private Island Airstrip behavior, or customize them in `.env` for any account level:
+
+| Variable | Default | Options / Effect |
+| :--- | :---: | :--- |
+| `SLEEP_START_HOUR` | `23` | Local hour (`0`–`23`) when your sleep curfew begins (`23` = 11 PM). Set `SLEEP_START_HOUR` equal to `SLEEP_END_HOUR` (e.g., `0` and `0`) to disable curfew warnings completely. |
+| `SLEEP_END_HOUR` | `6` | Local hour (`0`–`23`) when your sleep curfew ends (`6` = 6 AM). |
+| `TRAVEL_METHOD` | `auto` | `auto` detects Standard Travel Agency, Airstrip (`perks.property`), or WLT Private Jet (`perks.stock`) directly from Torn API perks. Use `standard`, `airstrip`, `wlt`, or `business` to override manually. |
+| `MUSEUM_MODE` | `auto` | `auto` checks Torn API v2 (`education.complete` course `21` / `Bachelor of History` + `perks.education`). If `false`, disables Museum hoarding/Points alerts and switches Smart Flights to **Direct Resale Mode** (highest `$/min` on Item Market/Bazaar). Use `true` or `false` to override. |
+| `BAZAAR_MODE` | `auto` | `auto` reads Torn API v2 `bazaar.exists`. If `false`, skips hourly Bazaar reprice scans & daily Bazaar liquidation alerts and deducts the 5% Item Market fee in Direct Resale travel math. |
+| `DISPLAY_CASE_MODE` | `auto` | `auto` detects Display Case items via Torn API v2 (`display.items`); set `DISPLAY_CASE_MODE=true` if you own an **empty** Display Case (Torn API v2 does not expose an explicit empty-case ownership flag), or `false` if you don't own one. |
+| `ENABLE_DISPLAY_CASE_ALERTS` | `true` | Set to `false` to mute 7:00 AM Display Case collection scans and Discord alerts even if you own a Display Case. |
+
 ---
 
 ## Step 2 — Install Python & Set Up the App
@@ -135,7 +148,7 @@ For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incom
 - **Museum Set-Completion Smart Flights:**
   - Strictly prioritizes completing **13-item Plushie** and **11-item Flower** Museum sets (`10 Points / set`) rather than single-item resale.
   - Sorts destinations strictly by `(owned ascending, caps_bars, -est_profit_per_minute, roundtrip_minutes)` so zero-stock bottleneck items always rank first.
-  - Detects dynamic carry capacity from `travelinventory` (with `perks` fallback, auto-adjusting between war mode and normal Excursion perks), locks durations to Airstrip timings, calculates **Cash-to-Carry** (`cost * travel_capacity`), filters Organized Crime & Ranked War flight conflicts, and flags flights returning past the 11:00 PM curfew.
+  - Detects dynamic carry capacity from `travelinventory` (with `perks` fallback, auto-adjusting between war mode and normal Excursion perks), auto-detects Standard / Airstrip / WLT flight durations from Torn perks (with `.env` override), calculates **Cash-to-Carry** (`cost * travel_capacity`), filters Organized Crime & Ranked War flight conflicts, and flags flights returning past the 11:00 PM curfew.
 - **60-Second Pre-Landing YATA Briefing & Inbound Return Prep:**
   - Forces an immediate YATA overseas stock check `<= 60s` before landing abroad so you get **Mug Guard + Buy Now + Restock Tick** alerts before touchdown.
   - Warns `<= 60s` before landing back in Torn with high wallet cash (`>= $500,000`) so you can bank or vault safely.

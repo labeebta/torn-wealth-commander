@@ -157,14 +157,59 @@ def _format_clock_12h(dt: datetime) -> str:
     return f"{hour_12}:{dt.minute:02d} {ampm}"
 
 
+def _format_hour_short_12h(hour: int) -> str:
+    """Format an hour (0-23) cleanly as '11 PM' or '6 AM'."""
+    h = int(hour) % 24
+    suffix = "AM" if h < 12 else "PM"
+    h12 = h % 12 or 12
+    return f"{h12} {suffix}"
+
+
+def _resolve_travel_roundtrip_table(travel_method: str | None) -> tuple[str, dict[str, int]]:
+    """Resolve canonical travel method label and round-trip minute table."""
+    norm = str(travel_method or "").strip().lower()
+    if not norm or norm == "auto":
+        cfg_norm = str(config.TRAVEL_METHOD or "auto").strip().lower()
+        norm = cfg_norm if cfg_norm in ("standard", "airstrip", "wlt", "business", "business class", "bct") else "standard"
+    if norm == "airstrip":
+        return "Airstrip", config.TRAVEL_ROUNDTRIP_MINUTES_AIRSTRIP
+    if norm in ("wlt", "private", "private jet"):
+        return "WLT", config.TRAVEL_ROUNDTRIP_MINUTES_WLT
+    if norm in ("business", "business class", "bct"):
+        return "Business", config.TRAVEL_ROUNDTRIP_MINUTES_BUSINESS
+    return "Standard", config.TRAVEL_ROUNDTRIP_MINUTES_STANDARD
+
+
+def _lookup_market_lowest_price(
+    market_items: dict[Any, dict[str, Any]] | None,
+    item_id: int,
+) -> int | None:
+    """Safely look up Item Market lowest price by int or str item ID."""
+    if not isinstance(market_items, dict):
+        return None
+    entry = market_items.get(item_id)
+    if entry is None:
+        entry = market_items.get(str(item_id))
+    if not isinstance(entry, dict):
+        return None
+    raw_price = entry.get("lowest_price")
+    if raw_price is None:
+        return None
+    try:
+        val = int(raw_price)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def evaluate_travel_curfew(
     roundtrip_minutes: int | None,
     now_dt: datetime | None = None,
-    curfew_start_hour: int = config.SLEEP_CURFEW_START_HOUR,
-    curfew_end_hour: int = config.SLEEP_CURFEW_END_HOUR,
+    curfew_start_hour: int | None = None,
+    curfew_end_hour: int | None = None,
     buffer_minutes: int = config.TRAVEL_TURNAROUND_BUFFER_MINUTES,
 ) -> dict[str, Any]:
-    """Compute estimated local return time and flag 11:00 PM – 6:00 AM curfew warnings without hiding flights."""
+    """Compute estimated local return time and configurable sleep curfew warnings without hiding flights."""
     if roundtrip_minutes is None or int(roundtrip_minutes) <= 0:
         return {
             "est_return_time": None,
@@ -174,17 +219,37 @@ def evaluate_travel_curfew(
             "curfew_warning": None,
         }
 
+    start_h = (config.SLEEP_START_HOUR if curfew_start_hour is None else int(curfew_start_hour)) % 24
+    end_h = (config.SLEEP_END_HOUR if curfew_end_hour is None else int(curfew_end_hour)) % 24
+
     current_dt = datetime.now() if now_dt is None else now_dt
     est_return_dt = current_dt + timedelta(minutes=int(roundtrip_minutes) + int(buffer_minutes))
     est_return_time = _format_clock_12h(est_return_dt)
     est_return_str = f"Est. back ~{est_return_time}"
 
-    if current_dt.hour >= curfew_start_hour or current_dt.hour < curfew_end_hour:
+    if start_h == end_h:
+        return {
+            "est_return_time": est_return_time,
+            "est_return_str": est_return_str,
+            "misses_curfew": False,
+            "in_sleep_window": False,
+            "curfew_warning": None,
+        }
+
+    if start_h > end_h:
+        currently_sleeping = current_dt.hour >= start_h or current_dt.hour < end_h
+    else:
+        currently_sleeping = start_h <= current_dt.hour < end_h
+
+    if currently_sleeping:
         in_sleep_window = True
         misses_curfew = False
-        curfew_warning: str | None = f"Sleep hours (11 PM–6 AM) — {est_return_str}"
+        window_label = f"{_format_hour_short_12h(start_h)}–{_format_hour_short_12h(end_h)}"
+        curfew_warning: str | None = f"Sleep hours ({window_label}) — {est_return_str}"
     else:
-        curfew_dt = current_dt.replace(hour=curfew_start_hour, minute=0, second=0, microsecond=0)
+        curfew_dt = current_dt.replace(hour=start_h, minute=0, second=0, microsecond=0)
+        if curfew_dt <= current_dt:
+            curfew_dt += timedelta(days=1)
         curfew_label = _format_clock_12h(curfew_dt)
         in_sleep_window = False
         if est_return_dt >= curfew_dt:
@@ -316,7 +381,7 @@ def recommend_smart_flights(
     surplus_cap: int = config.MUSEUM_ITEM_SURPLUS_CAP,
     min_stock: int | None = None,
     points_market_price: int | None = None,
-    travel_method: str | None = "Airstrip",
+    travel_method: str | None = None,
     travel_capacity: int = config.TRAVEL_CAPACITY,
     excluded_countries: set[str] | frozenset[str] | None = None,
     now_dt: datetime | None = None,
@@ -330,10 +395,11 @@ def recommend_smart_flights(
     rw_opponent_name: str | None = None,
     rw_start_ts: int | float | None = None,
     rw_is_upcoming: bool | None = None,
+    museum_unlocked: bool = True,
+    has_bazaar: bool = True,
 ) -> dict[str, Any]:
-    """Rank fresh overseas destinations strictly by owned ascending, caps_bars, Museum Points $/min, and round-trip."""
-    del market_items  # Travel valuation is strictly Museum Points-only; single-item market prices are ignored.
-    use_airstrip = str(travel_method or "Airstrip").strip().lower() != "standard"
+    """Rank fresh overseas destinations (Museum Set Mode when unlocked, Direct Resale $/min when locked)."""
+    method_label, roundtrip_table = _resolve_travel_roundtrip_table(travel_method)
     pt_price = int(points_market_price) if (points_market_price is not None and int(points_market_price) > 0) else None
     exact_filtered = bool(oc_time_left_seconds is not None or rw_time_left_seconds is not None or rw_is_active)
     eff_rw_is_upcoming = (
@@ -349,15 +415,20 @@ def recommend_smart_flights(
         rw_is_active=rw_is_active,
         conflict_buffer_minutes=conflict_buffer_minutes,
     )
-    valuation_mode = "museum_points"
+    valuation_mode = "museum_points" if museum_unlocked else "direct_resale"
+    mode_label = "Museum Set Mode" if museum_unlocked else "Direct Resale Mode — Museum Locked"
+    resale_fee_rate = 0.0 if has_bazaar else config.ITEM_MARKET_FEE_RATE
     if not yata_data.get("ok"):
         return {
             "ok": False,
-            "inventory_aware": owned_counts is not None,
-            "profit_aware": pt_price is not None,
+            "inventory_aware": bool(museum_unlocked and owned_counts is not None),
+            "profit_aware": pt_price is not None if museum_unlocked else bool(market_items),
             "valuation_mode": valuation_mode,
+            "mode_label": mode_label,
+            "museum_unlocked": bool(museum_unlocked),
+            "has_bazaar": bool(has_bazaar),
             "points_market_price": pt_price,
-            "travel_method": "Airstrip" if use_airstrip else "Standard",
+            "travel_method": method_label,
             "travel_capacity": travel_capacity,
             "rw_long_haul_suppressed": bool(excluded_countries or rw_is_active),
             "exact_duration_filtered": exact_filtered,
@@ -381,11 +452,8 @@ def recommend_smart_flights(
         }
 
     fresh_countries = yata_data.get("fresh_countries") or {}
-    inventory_aware = owned_counts is not None
-    profit_aware = pt_price is not None
-    roundtrip_table = (
-        config.TRAVEL_ROUNDTRIP_MINUTES_AIRSTRIP if use_airstrip else config.TRAVEL_ROUNDTRIP_MINUTES_STANDARD
-    )
+    inventory_aware = bool(museum_unlocked and owned_counts is not None)
+    profit_aware = (pt_price is not None) if museum_unlocked else bool(market_items)
     excluded_set = {c.strip().lower() for c in (excluded_countries or ())}
     if rw_is_active:
         excluded_set |= set(config.LONG_HAUL_COUNTRIES)
@@ -460,7 +528,7 @@ def recommend_smart_flights(
             owned = int(owned_counts.get(item_id, 0)) if owned_counts is not None else None
             set_min = plushie_min if category == "Plushie" else flower_min
 
-            if owned is not None and (owned >= surplus_cap or owned >= set_min + surplus_cap):
+            if museum_unlocked and owned is not None and (owned >= surplus_cap or owned >= set_min + surplus_cap):
                 skipped_surplus.append(
                     {
                         **item,
@@ -471,10 +539,17 @@ def recommend_smart_flights(
                 continue
 
             cost = int(item.get("cost") or 0)
-            set_size = plushie_set_size if category == "Plushie" else flower_set_size
-            effective_unit_value = (
-                round((10 * pt_price) / set_size, 2) if pt_price is not None else None
-            )
+            if museum_unlocked:
+                set_size = plushie_set_size if category == "Plushie" else flower_set_size
+                effective_unit_value = (
+                    round((10 * pt_price) / set_size, 2) if pt_price is not None else None
+                )
+            else:
+                mkt_low = _lookup_market_lowest_price(market_items, item_id)
+                effective_unit_value = (
+                    round(mkt_low * (1.0 - resale_fee_rate), 2) if mkt_low is not None else None
+                )
+
             est_unit_profit = (
                 round(effective_unit_value - cost, 2) if effective_unit_value is not None else None
             )
@@ -498,7 +573,9 @@ def recommend_smart_flights(
                 {
                     **item,
                     "owned": owned,
-                    "set_bottleneck": set_min if owned is not None else None,
+                    "set_bottleneck": set_min if (museum_unlocked and owned is not None) else None,
+                    "valuation_mode": valuation_mode,
+                    "resale_fee_rate": 0.0 if museum_unlocked else resale_fee_rate,
                     "is_high_profit_country": country_code in config.HIGH_PROFIT_COUNTRIES,
                     "one_way_minutes": one_way_min,
                     "roundtrip_minutes": roundtrip_min,
@@ -560,6 +637,7 @@ def recommend_smart_flights(
                     "cost": cand["cost"],
                     "cash_to_carry": cand["cash_to_carry"],
                     "owned": cand["owned"],
+                    "valuation_mode": valuation_mode,
                     "effective_unit_value": cand["effective_unit_value"],
                     "est_unit_profit": cand["est_unit_profit"],
                     "est_profit_per_trip": cand["est_profit_per_trip"],
@@ -593,8 +671,11 @@ def recommend_smart_flights(
         "inventory_aware": inventory_aware,
         "profit_aware": profit_aware,
         "valuation_mode": valuation_mode,
+        "mode_label": mode_label,
+        "museum_unlocked": bool(museum_unlocked),
+        "has_bazaar": bool(has_bazaar),
         "points_market_price": pt_price,
-        "travel_method": "Airstrip" if use_airstrip else "Standard",
+        "travel_method": method_label,
         "travel_capacity": travel_capacity,
         "rw_long_haul_suppressed": bool(excluded_set or rw_is_active or rw_filtered_countries),
         "exact_duration_filtered": exact_filtered,
@@ -675,21 +756,25 @@ def recommend_abroad_buy(
     travel_capacity: int = config.TRAVEL_CAPACITY,
     now_dt: datetime | None = None,
     market_items: dict[int, dict[str, Any]] | None = None,
+    museum_unlocked: bool = True,
+    has_bazaar: bool = True,
 ) -> dict[str, Any]:
-    """Summarize in-stock vs out-of-stock Museum items in the current country sorted by set completion."""
-    del market_items  # Travel valuation is strictly Museum Points-only; single-item market prices are ignored.
+    """Summarize in-stock vs out-of-stock tracked items in current country (Museum Sets or Direct Resale)."""
     country_code = _resolve_country_code(destination)
     country_name = (
         config.YATA_COUNTRY_NAMES.get(country_code, destination or "Unknown")
         if country_code
         else str(destination or "Unknown")
     )
+    valuation_mode = "museum_points" if museum_unlocked else "direct_resale"
     if not country_code or not yata_data or not yata_data.get("ok"):
         return {
             "ok": False,
             "country_code": country_code,
             "country_name": country_name,
             "has_yata_data": False,
+            "valuation_mode": valuation_mode,
+            "museum_unlocked": bool(museum_unlocked),
             "top_buy": None,
             "in_stock": [],
             "out_of_stock": [],
@@ -705,6 +790,8 @@ def recommend_abroad_buy(
             "country_code": country_code,
             "country_name": country_name,
             "has_yata_data": False,
+            "valuation_mode": valuation_mode,
+            "museum_unlocked": bool(museum_unlocked),
             "top_buy": None,
             "in_stock": [],
             "out_of_stock": [],
@@ -717,6 +804,7 @@ def recommend_abroad_buy(
         if (points_market_price is not None and int(points_market_price) > 0)
         else None
     )
+    resale_fee_rate = 0.0 if has_bazaar else config.ITEM_MARKET_FEE_RATE
     plushie_set_size = len(config.PLUSHIES)
     flower_set_size = len(config.FLOWERS)
 
@@ -744,8 +832,12 @@ def recommend_abroad_buy(
         name = str(live.get("name") or meta["name"])
         category = str(live.get("category") or meta["category"])
         owned = int(owned_counts.get(iid, 0)) if owned_counts is not None else None
-        set_size = plushie_set_size if category == "Plushie" else flower_set_size
-        eff_val = round((10 * pt_price) / set_size, 2) if pt_price is not None else None
+        if museum_unlocked:
+            set_size = plushie_set_size if category == "Plushie" else flower_set_size
+            eff_val = round((10 * pt_price) / set_size, 2) if pt_price is not None else None
+        else:
+            mkt_low = _lookup_market_lowest_price(market_items, iid)
+            eff_val = round(mkt_low * (1.0 - resale_fee_rate), 2) if mkt_low is not None else None
         unit_profit = round(eff_val - cost, 2) if eff_val is not None else None
 
         row = {
@@ -755,6 +847,7 @@ def recommend_abroad_buy(
             "quantity": qty,
             "cost": cost,
             "owned": owned,
+            "valuation_mode": valuation_mode,
             "age_seconds": country_age_seconds,
             "effective_unit_value": eff_val,
             "est_unit_profit": unit_profit,
@@ -767,14 +860,23 @@ def recommend_abroad_buy(
         else:
             out_of_stock.append(row)
 
-    in_stock.sort(
-        key=lambda x: (
-            (0 if x["owned"] == 0 else 1, x["owned"]) if x["owned"] is not None else (0, 0),
-            -(x["est_unit_profit"] if x["est_unit_profit"] is not None else -1e9),
-            -x["quantity"],
-            x["name"],
+    if museum_unlocked:
+        in_stock.sort(
+            key=lambda x: (
+                (0 if x["owned"] == 0 else 1, x["owned"]) if x["owned"] is not None else (0, 0),
+                -(x["est_unit_profit"] if x["est_unit_profit"] is not None else -1e9),
+                -x["quantity"],
+                x["name"],
+            )
         )
-    )
+    else:
+        in_stock.sort(
+            key=lambda x: (
+                -(x["est_unit_profit"] if x["est_unit_profit"] is not None else -1e9),
+                -x["quantity"],
+                x["name"],
+            )
+        )
     out_of_stock.sort(key=lambda x: x["name"])
 
     all_out_of_stock = bool(not in_stock and out_of_stock)
@@ -785,6 +887,8 @@ def recommend_abroad_buy(
         "country_code": country_code,
         "country_name": country_name,
         "has_yata_data": True,
+        "valuation_mode": valuation_mode,
+        "museum_unlocked": bool(museum_unlocked),
         "age_seconds": country_age_seconds,
         "top_buy": in_stock[0] if in_stock else None,
         "in_stock": in_stock,

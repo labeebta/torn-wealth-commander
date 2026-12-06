@@ -158,9 +158,10 @@ class StrategyReview2026Tests(unittest.TestCase):
         perks_pi = {**perks_std, "property": ["+ 10 travel item capacity"]}
         self.assertEqual(torn_client._compute_travel_capacity(perks_pi), 29)
 
-        self.assertEqual(config.TRAVEL_METHOD, "airstrip")
+        self.assertEqual(config.TRAVEL_METHOD, "auto")
         self.assertEqual(config.TRAVEL_CAPACITY, 13)
-        self.assertEqual(main._detect_travel_method({"travel": {"method": "Standard"}}), "Airstrip")
+        self.assertEqual(main._detect_travel_method({"travel": {"method": "Standard"}}), "Standard")
+        self.assertEqual(main._detect_travel_method({"travel_method": "airstrip", "travel": {}}), "Airstrip")
         self.assertEqual(main._detect_travel_capacity({"travel": {}}, "Airstrip"), config.TRAVEL_CAPACITY)
         self.assertEqual(main._detect_travel_capacity({"travel_capacity": 19, "travel": {}}, "Airstrip"), 19)
         self.assertFalse(config.ENABLE_RACING)

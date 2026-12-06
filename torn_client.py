@@ -104,6 +104,66 @@ def _compute_travel_capacity(perks: dict[str, Any] | None) -> int | None:
     return (5 + bonus) if matched else None
 
 
+def _merged_perk_list(raw: dict[str, Any], v2_key: str, *v1_keys: str) -> list[Any]:
+    """Merge v2 perks.<cat> and optional v1 *_perks lists safely without duplicates."""
+    merged: list[Any] = []
+    perks_v2 = raw.get("perks")
+    if isinstance(perks_v2, dict) and isinstance(perks_v2.get(v2_key), list):
+        merged.extend(perks_v2[v2_key])
+    for k in v1_keys:
+        v1_list = raw.get(k)
+        if isinstance(v1_list, list):
+            for entry in v1_list:
+                if entry not in merged:
+                    merged.append(entry)
+    return merged
+
+
+def _has_wlt_stock_perk(stock_perks: Any) -> bool:
+    """Return True if stock perks include Wind Lines Travel / Private Jet (-50% travel time)."""
+    if not isinstance(stock_perks, list):
+        return False
+    for entry in stock_perks:
+        text = str(entry).lower()
+        if "private jet" in text or "50% travel time" in text or "(wlt)" in text:
+            return True
+    return False
+
+
+def _has_airstrip_property_perk(property_perks: Any) -> bool:
+    """Return True if property perks include an active Airstrip (-30% travel time with pilot)."""
+    if not isinstance(property_perks, list):
+        return False
+    for entry in property_perks:
+        text = str(entry).lower()
+        if "airstrip" in text or "30% travel time" in text:
+            return True
+    return False
+
+
+def detect_travel_method(
+    raw_user_data: dict[str, Any] | None,
+    mode: str | None = None,
+) -> str:
+    """Resolve 'standard', 'airstrip', 'wlt', or 'business' from explicit override or Torn perks."""
+    effective_mode = str(config.TRAVEL_METHOD if mode is None else mode).strip().lower() or "auto"
+    if effective_mode in ("standard", "airstrip", "wlt", "business"):
+        return effective_mode
+    if effective_mode in ("business class", "bct"):
+        return "business"
+
+    raw = raw_user_data if isinstance(raw_user_data, dict) else {}
+    stock_perks = _merged_perk_list(raw, "stock", "stock_perks")
+    if _has_wlt_stock_perk(stock_perks):
+        return "wlt"
+
+    prop_perks = _merged_perk_list(raw, "property", "property_perks")
+    if _has_airstrip_property_perk(prop_perks):
+        return "airstrip"
+
+    return "standard"
+
+
 def extract_travel_capacity(raw_user_data: dict[str, Any] | None) -> int:
     """Resolve live available travel carry capacity from travelinventory (primary) or perks (fallback)."""
     if not isinstance(raw_user_data, dict):
@@ -170,7 +230,7 @@ def extract_travel_capacity(raw_user_data: dict[str, Any] | None) -> int:
     if perk_cap is not None:
         prop_perks = merged_perks.get("property") or []
         has_prop_bonus = any(_TRAVEL_PERK_PATTERN.search(str(p)) for p in prop_perks)
-        if not has_prop_bonus and config.TRAVEL_METHOD.strip().lower() == "airstrip":
+        if not has_prop_bonus and _has_airstrip_property_perk(prop_perks):
             perk_cap += 5  # Airstrip adds +5 carry slots when not already reported under property perks
         return max(1, perk_cap)
 
@@ -363,6 +423,94 @@ def parse_ranked_wars(
         "factions": factions_raw,
         "suppress_long_haul": suppress_long_haul,
         "error": None,
+    }
+
+
+def _parse_override_mode(raw_mode: str | None) -> bool | None:
+    """Return True/False when explicitly forced, or None when set to 'auto'."""
+    if raw_mode is None:
+        return None
+    norm = str(raw_mode).strip().lower()
+    if norm in ("true", "1", "yes", "on"):
+        return True
+    if norm in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
+def detect_account_unlocks(
+    raw_user_data: dict[str, Any] | None,
+    museum_mode: str | None = None,
+    bazaar_mode: str | None = None,
+    display_case_mode: str | None = None,
+) -> dict[str, bool]:
+    """Detect Museum, Bazaar, and Display Case unlocks from Torn API v2 user data + .env overrides."""
+    raw = raw_user_data if isinstance(raw_user_data, dict) else {}
+
+    m_override = _parse_override_mode(config.MUSEUM_MODE if museum_mode is None else museum_mode)
+    if m_override is not None:
+        museum_unlocked = m_override
+    else:
+        edu_raw = raw.get("education") or {}
+        perks_raw = raw.get("perks") or {}
+        complete_list = edu_raw.get("complete") if isinstance(edu_raw, dict) else None
+        edu_perks = perks_raw.get("education") if isinstance(perks_raw, dict) else None
+
+        has_course_21 = isinstance(complete_list, list) and any(
+            str(cid) == str(config.BACHELOR_OF_HISTORY_COURSE_ID) for cid in complete_list
+        )
+        has_museum_perk = isinstance(edu_perks, list) and any(
+            "museum unlocked" in str(perk).lower() for perk in edu_perks
+        )
+        if has_course_21 or has_museum_perk:
+            museum_unlocked = True
+        elif isinstance(complete_list, list) or isinstance(edu_perks, list):
+            museum_unlocked = False
+        else:
+            museum_unlocked = True  # Minimal mock payloads lacking education/perks keep default
+
+    b_override = _parse_override_mode(config.BAZAAR_MODE if bazaar_mode is None else bazaar_mode)
+    if b_override is not None:
+        has_bazaar = b_override
+    else:
+        bazaar_raw = raw.get("bazaar")
+        if bazaar_raw is None and isinstance(raw.get("items"), dict):
+            bazaar_raw = raw["items"].get("bazaar")
+        if isinstance(bazaar_raw, dict):
+            if bazaar_raw.get("exists") is not None:
+                has_bazaar = bool(bazaar_raw["exists"])
+            elif isinstance(bazaar_raw.get("items"), list):
+                has_bazaar = len(bazaar_raw["items"]) > 0
+            else:
+                has_bazaar = True
+        elif isinstance(bazaar_raw, list):
+            has_bazaar = len(bazaar_raw) > 0
+        else:
+            has_bazaar = True
+
+    d_override = _parse_override_mode(config.DISPLAY_CASE_MODE if display_case_mode is None else display_case_mode)
+    if d_override is not None:
+        has_display_case = d_override
+    else:
+        display_raw = raw.get("display")
+        if display_raw is None and isinstance(raw.get("items"), dict):
+            display_raw = raw["items"].get("display")
+        if isinstance(display_raw, dict):
+            if display_raw.get("exists") is not None:
+                has_display_case = bool(display_raw["exists"])
+            elif isinstance(display_raw.get("items"), list):
+                has_display_case = len(display_raw["items"]) > 0
+            else:
+                has_display_case = True
+        elif isinstance(display_raw, list):
+            has_display_case = len(display_raw) > 0
+        else:
+            has_display_case = True
+
+    return {
+        "museum_unlocked": museum_unlocked,
+        "has_bazaar": has_bazaar,
+        "has_display_case": has_display_case,
     }
 
 
@@ -960,6 +1108,7 @@ class TornClient:
                 },
             },
             "travel_capacity": detected_travel_capacity,
+            "travel_method": detect_travel_method(raw),
             "travel": {
                 "destination": destination,
                 "method": travel_raw.get("method"),
@@ -972,6 +1121,7 @@ class TornClient:
                 "is_landing_soon": is_landing_soon,
                 "travel_capacity": detected_travel_capacity,
                 "detected_travel_capacity": detected_travel_capacity,
+                "detected_travel_method": detect_travel_method(raw),
             },
             "items": {
                 "display": display_items,
@@ -998,6 +1148,10 @@ class TornClient:
             "properties": raw.get("properties") or [],
             "stocks": raw.get("stocks") or [],
             "attacks": attacks_list,
+            "unlocks": {
+                **detect_account_unlocks(raw),
+                "travel_method": detect_travel_method(raw),
+            },
         }
 
     def fetch_user_bazaar(self) -> dict[str, Any]:
@@ -1394,7 +1548,7 @@ class TornClient:
         snapshot = {
             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
             "enable_racing": config.ENABLE_RACING,
-            "travel_method": config.TRAVEL_METHOD,
+            "travel_method": profile.get("travel_method") or config.TRAVEL_METHOD,
             "travel_capacity": travel_cap,
             "stocks_value": stocks_value,
             "goal_progress": {
