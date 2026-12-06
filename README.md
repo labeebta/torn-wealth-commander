@@ -49,15 +49,15 @@ Automated Torn City wealth, travel, war, and survival companion with Discord web
 - **`TORNSTATS_API_KEY`:** Link a Limited Torn API key on [tornstats.com](https://www.tornstats.com), then open TornStats **Settings** and copy your native `TS_...` key into `TORNSTATS_API_KEY=`.
 
 ### Optional Progression & Schedule Customization (30-Second Tuning)
-Leave these unset (or at defaults) for standard Museum + Private Island Airstrip behavior, or customize them in `.env` for any account level:
+Leave these unset (or at defaults) to auto-detect your travel method and account unlocks directly from `/v2/user` perks (`0` extra API calls), or customize any setting in `.env` in 30 seconds:
 
 | Variable | Default | Options / Effect |
 | :--- | :---: | :--- |
 | `SLEEP_START_HOUR` | `23` | Local hour (`0`–`23`) when your sleep curfew begins (`23` = 11 PM). Set `SLEEP_START_HOUR` equal to `SLEEP_END_HOUR` (e.g., `0` and `0`) to disable curfew warnings completely. |
 | `SLEEP_END_HOUR` | `6` | Local hour (`0`–`23`) when your sleep curfew ends (`6` = 6 AM). |
-| `TRAVEL_METHOD` | `auto` | `auto` detects Standard Travel Agency, Airstrip (`perks.property`), or WLT Private Jet (`perks.stock`) directly from Torn API perks. Use `standard`, `airstrip`, `wlt`, or `business` to override manually. |
-| `MUSEUM_MODE` | `auto` | `auto` checks Torn API v2 (`education.complete` course `21` / `Bachelor of History` + `perks.education`). If `false`, disables Museum hoarding/Points alerts and switches Smart Flights to **Direct Resale Mode** (highest `$/min` on Item Market/Bazaar). Use `true` or `false` to override. |
-| `BAZAAR_MODE` | `auto` | `auto` reads Torn API v2 `bazaar.exists`. If `false`, skips hourly Bazaar reprice scans & daily Bazaar liquidation alerts and deducts the 5% Item Market fee in Direct Resale travel math. |
+| `TRAVEL_METHOD` | `auto` | `auto` detects **Standard Travel Agency**, **Airstrip** (`perks.property` + hired pilot), or **WLT Private Jet** (`perks.stock`) directly from `/v2/user` perks with `0` extra API calls. Faction mates only need to override (`standard`, `airstrip`, `wlt`, `business`) if forcing a specific method. |
+| `MUSEUM_MODE` | `auto` | `auto` checks Torn API v2 (`education.complete` course `21` / `Bachelor of History` + `perks.education`). When `false`, disables Museum hoarding/Points alerts and switches Smart Flights to **Direct Resale Mode** (highest `$/min` on Item Market/Bazaar). Use `true` or `false` to override. |
+| `BAZAAR_MODE` | `auto` | `auto` reads Torn API v2 `bazaar.exists`. When `false`, skips hourly Bazaar reprice scans & daily Bazaar liquidation alerts and deducts the 5% Item Market fee in Direct Resale travel math. |
 | `DISPLAY_CASE_MODE` | `auto` | `auto` detects Display Case items via Torn API v2 (`display.items`); set `DISPLAY_CASE_MODE=true` if you own an **empty** Display Case (Torn API v2 does not expose an explicit empty-case ownership flag), or `false` if you don't own one. |
 | `ENABLE_DISPLAY_CASE_ALERTS` | `true` | Set to `false` to mute 7:00 AM Display Case collection scans and Discord alerts even if you own a Display Case. |
 
@@ -95,7 +95,8 @@ Leave these unset (or at defaults) for standard Museum + Private Island Airstrip
      ```
    - **What to check in the output:**
      - `[DRY-RUN] Discord Channel Routing:` shows each logical channel's resolved status (`dedicated`, `default`, or `fallback:urgent`).
-     - The final `[DRY-RUN] Summary:` line shows **`env=PASS`**, **`torn_api=PASS`**, and **`discord_embed=PASS`** (confirming your Torn API key, YATA stock fetch, and Discord webhook test embed all succeeded).
+     - `[DRY-RUN] Account Unlocks & Progression:` confirms your auto-detected `travel` method (`Standard` / `Airstrip` / `WLT`), `museum_unlocked`, `has_bazaar`, `has_display_case`, and `curfew`.
+     - The final `[DRY-RUN] Summary:` line shows **`env=PASS`**, **`torn_api=PASS`**, and **`discord_embed=PASS`** (confirming your Torn API key, YATA stock fetch, and Discord webhook test embed all succeeded; gated-off features show `SKIPPED`).
 5. **Start the Tracker:**
    - **Windows:**
      ```powershell
@@ -145,10 +146,15 @@ For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incom
 ## About the App (Features, Channel Routing & API Budget)
 
 ### Core Features
-- **Museum Set-Completion Smart Flights:**
-  - Strictly prioritizes completing **13-item Plushie** and **11-item Flower** Museum sets (`10 Points / set`) rather than single-item resale.
-  - Sorts destinations strictly by `(owned ascending, caps_bars, -est_profit_per_minute, roundtrip_minutes)` so zero-stock bottleneck items always rank first.
-  - Detects dynamic carry capacity from `travelinventory` (with `perks` fallback, auto-adjusting between war mode and normal Excursion perks), auto-detects Standard / Airstrip / WLT flight durations from Torn perks (with `.env` override), calculates **Cash-to-Carry** (`cost * travel_capacity`), filters Organized Crime & Ranked War flight conflicts, and flags flights returning past the 11:00 PM curfew.
+- **Progression-Aware Modes:**
+  - Automatically detects **Museum unlock** (`Bachelor of History` / perk), switching cleanly between **Museum Set Mode** (`10 Points / set` strict `owned`-first completion) and **Direct Resale Mode** (`5%` Item Market fee when `has_bazaar=False` vs. `0%` Bazaar fee when `has_bazaar=True`).
+  - Automatically detects **Bazaar ownership** (`bazaar.exists`) and **Display Case ownership** (`display.items` + `ENABLE_DISPLAY_CASE_ALERTS`), skipping unneeded scans/alerts on newer accounts.
+  - Supports custom local sleep curfew windows (`SLEEP_START_HOUR` / `SLEEP_END_HOUR`, or disabled when equal).
+- **Smart Flights (`Auto-Detected Travel Method` & Dynamic Capacity):**
+  - **Auto-Detected Travel Method:** Automatically detects **Standard**, **Airstrip**, or **WLT** (`perks.property` / `perks.stock`, or manual `standard`/`airstrip`/`wlt`/`business` override via `TRAVEL_METHOD`) alongside dynamic carry capacity via `travelinventory`.
+  - In **Museum Set Mode**, strictly prioritizes completing **13-item Plushie** and **11-item Flower** sets (`10 Points / set`) sorted by `(owned ascending, caps_bars, -est_profit_per_minute, roundtrip_minutes)`.
+  - In **Direct Resale Mode — Museum Locked**, ranks in-stock destinations by direct resale `$/min` (deducting 5% Item Market fee unless `has_bazaar=True`).
+  - Calculates **Cash-to-Carry** (`cost * travel_capacity`), filters Organized Crime & Ranked War flight conflicts, and flags flights overlapping your configured sleep curfew.
 - **60-Second Pre-Landing YATA Briefing & Inbound Return Prep:**
   - Forces an immediate YATA overseas stock check `<= 60s` before landing abroad so you get **Mug Guard + Buy Now + Restock Tick** alerts before touchdown.
   - Warns `<= 60s` before landing back in Torn with high wallet cash (`>= $500,000`) so you can bank or vault safely.
@@ -170,8 +176,8 @@ For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incom
 | `status` | `DISCORD_WEBHOOK_STATUS` | `DISCORD_WEBHOOK_URL` | Energy/Nerve full bars, Drug/Education finished, Blood Draw Ready, Low Empty Blood Bags (in Torn), Dry-run Startup Test |
 
 ### API Rate Limit & Testing
-- **API Budget:** Polls Torn every `120s` for account/OC/chain state (`30s` during fast-poll hospital/landing windows) and every `600s` for market/YATA/faction war scans, averaging ~**`5.70 req/min`** under the hard **`20 req/min`** rate-limiter cap (`0` extra Torn API calls for Ranked War milestones or Cash-to-Carry).
-- **Offline Unit Tests (79 tests):**
+- **API Budget:** Polls Torn every `120s` for account/OC/chain state (`30s` during fast-poll hospital/landing windows) and every `600s` for market/YATA/faction war scans, averaging ~**`5.70 req/min`** under the hard **`20 req/min`** rate-limiter cap (`0` extra Torn API calls for Ranked War milestones, Cash-to-Carry, or auto-detected unlocks and travel method).
+- **Offline Unit Tests (85 tests):**
   - **Windows:**
     ```powershell
     .\.venv\Scripts\python.exe -m unittest discover -s tests -v
