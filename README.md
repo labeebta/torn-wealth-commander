@@ -1,0 +1,169 @@
+# Torn $2B Wealth Commander
+
+Automated Torn City wealth, travel, war, and survival companion with Discord webhook alerts — engineered to stay well under Torn's API rate limit (`20 req/min` hard cap; ~`5.70 avg req/min` steady-state).
+
+---
+
+## Step 1 — Configure `.env` (Do This First)
+
+1. Copy the template file `.env.example` to `.env` in the project root:
+   - **Windows (Command Prompt / PowerShell):**
+     ```powershell
+     copy .env.example .env
+     ```
+   - **Linux / macOS:**
+     ```bash
+     cp .env.example .env
+     ```
+2. **WARNING — NEVER share or commit `.env`!** It holds your private API keys and Discord webhook URLs (`.env` is already excluded in `.gitignore`).
+3. Open `.env` in a text editor and fill in your keys:
+
+| Variable | Required? | How to Get It |
+| :--- | :---: | :--- |
+| `TORN_API_KEY` | **Required** | In Torn, go to **Settings -> API Key** and generate a **Limited Access** key. |
+| `DISCORD_WEBHOOK_URL` | **Required** | Default fallback channel webhook (steps below). |
+| `DISCORD_WEBHOOK_URGENT` | Optional | Dedicated webhook for urgent/mug alerts (falls back to `DISCORD_WEBHOOK_URL` if blank). |
+| `DISCORD_WEBHOOK_TRAVEL` | Optional | Dedicated webhook for Smart Flights & Museum alerts (falls back to `DISCORD_WEBHOOK_URL` if blank). |
+| `DISCORD_WEBHOOK_FINANCE` | Optional | Dedicated webhook for Bank, Stocks, Bazaar & Display alerts (falls back to `DISCORD_WEBHOOK_URL` if blank). |
+| `DISCORD_WEBHOOK_COMBAT` | Optional | Dedicated webhook for Incoming Attack Intel & Ranked War alerts (falls back `COMBAT -> URGENT -> DISCORD_WEBHOOK_URL` if blank). |
+| `DISCORD_WEBHOOK_STATUS` | Optional | Dedicated webhook for bars, cooldowns, blood bags & startup pings (falls back to `DISCORD_WEBHOOK_URL` if blank). |
+| `DISCORD_USER_ID` | Optional | Enables `<@ID>` `@mention` pings on urgent alerts (leave blank to disable pings cleanly). |
+| `FFSCOUTER_API_KEY` | Optional | Extra attacker stat estimates from FFScouter (Fair Fight math still runs if blank). |
+| `TORNSTATS_API_KEY` | Optional | Extra attacker spy reports from TornStats (Fair Fight math still runs if blank). |
+
+### How to Get Discord Webhook URLs
+1. In Discord, click the **gear icon (Edit Channel)** on the text channel where you want alerts posted.
+2. Go to **Integrations -> Webhooks -> New Webhook -> Copy Webhook URL**.
+3. Paste that full URL into `.env`.
+   - **WARNING:** Always paste the full `https://discord.com/api/webhooks/...` URL — **NOT** the numeric Channel ID! A numeric Channel ID will fail with a missing-URL-scheme error.
+   - Any channel webhook variable left blank (`DISCORD_WEBHOOK_URGENT`, `TRAVEL`, `FINANCE`, `COMBAT`, `STATUS`) automatically falls back to `DISCORD_WEBHOOK_URL`.
+
+### How to Get Your Discord User ID (`DISCORD_USER_ID`, Optional)
+1. In Discord, open **User Settings -> Advanced** and turn on **Developer Mode**.
+2. Close Settings, right-click your own username/profile in Discord, and click **Copy User ID**.
+3. Paste that numeric ID into `DISCORD_USER_ID=` to receive `<@ID>` pings on urgent alerts (Mug Guard, 60-Second Pre-Landing, Hospital Exit, Ranked War `1h` / `started`, Incoming Mug/Hospital/RW attacks). Leave it blank to send embeds without `@mention` pings.
+
+### Optional Attack Intel Keys (`FFSCOUTER_API_KEY` & `TORNSTATS_API_KEY`)
+- **Without either key:** Built-in Fair Fight reverse-engineering math still estimates attacker battle stats automatically on every non-capped incoming hit.
+- **`FFSCOUTER_API_KEY`:** Register a minimal **Custom** Torn API key on [ffscouter.com](https://ffscouter.com) and paste that same key into `FFSCOUTER_API_KEY=`.
+- **`TORNSTATS_API_KEY`:** Link a Limited Torn API key on [tornstats.com](https://www.tornstats.com), then open TornStats **Settings** and copy your native `TS_...` key into `TORNSTATS_API_KEY=`.
+
+---
+
+## Step 2 — Install Python & Set Up the App
+
+1. **Install Python 3.10+:**
+   - Download from [python.org/downloads](https://www.python.org/downloads/).
+   - On Windows, **check "Add Python to PATH"** at the bottom of the first installer screen before clicking Install.
+2. **Download / Clone the Repository:**
+   - Clone or unzip this repository, then open PowerShell (Windows) or Terminal (Linux/macOS) inside the project folder.
+3. **Create a Virtual Environment (`.venv`) & Install Dependencies:**
+   - Create `.venv`:
+     ```bash
+     python -m venv .venv
+     ```
+   - Install requirements:
+     - **Windows (PowerShell / CMD):**
+       ```powershell
+       .\.venv\Scripts\pip.exe install -r requirements.txt
+       ```
+     - **Linux / macOS:**
+       ```bash
+       .venv/bin/pip install -r requirements.txt
+       ```
+4. **Verify Setup with a Dry-Run:**
+   - **Windows:**
+     ```powershell
+     .\.venv\Scripts\python.exe main.py --dry-run
+     ```
+   - **Linux / macOS:**
+     ```bash
+     .venv/bin/python main.py --dry-run
+     ```
+   - **What to check in the output:**
+     - `[DRY-RUN] Discord Channel Routing:` shows each logical channel's resolved status (`dedicated`, `default`, or `fallback:urgent`).
+     - The final `[DRY-RUN] Summary:` line shows **`env=PASS`**, **`torn_api=PASS`**, and **`discord_embed=PASS`** (confirming your Torn API key, YATA stock fetch, and Discord webhook test embed all succeeded).
+5. **Start the Tracker:**
+   - **Windows:**
+     ```powershell
+     .\.venv\Scripts\python.exe main.py
+     ```
+   - **Linux / macOS:**
+     ```bash
+     .venv/bin/python main.py
+     ```
+   - Running `main.py` starts the built-in **auto-reload supervisor**, which automatically restarts the worker if a crash occurs or if you edit `.env` or any `.py` file.
+
+### Available CLI Flags
+- `--dry-run`: Run one full check across `.env`, Torn API v2, YATA, and Discord (sends one startup test embed unless `--no-discord` is set), then exit.
+- `--no-discord`: Disable sending any Discord webhook messages (works with `--dry-run` or live runs).
+- `--set-bags COUNT`: Manually save your current Empty Blood Bag (`731`) stock count to `local_state.json` and exit.
+- `--worker`: Run the polling loop directly without the auto-reload supervisor wrapper.
+
+---
+
+## Step 3 — Running 24/7 (Windows Task Scheduler & Cloud Hosting)
+
+> **Important:** If you run the tracker on your home PC or laptop, **your computer must stay powered on and awake 24/7** for alerts to fire. If your PC sleeps, hibernates, or shuts down, polling stops immediately.
+
+### Option A: Windows Task Scheduler (Auto-Start at Logon or Startup)
+1. Press **Win + R**, type `taskschd.msc`, and press Enter to open **Task Scheduler**, then click **Create Task...** in the right sidebar.
+2. **General tab:**
+   - Name: `Torn Wealth Commander`
+   - Optionally select **Run whether user is logged on or not** for headless startup (Windows will ask for your account password on save).
+3. **Triggers tab:**
+   - Click **New...** and set **Begin the task** to **At log on** (or **At startup**).
+4. **Actions tab:**
+   - Click **New...** -> Action: **Start a program**
+   - **Program/script:** `C:\path\to\torn_tracker\.venv\Scripts\python.exe` *(tip: use `pythonw.exe` in the same folder instead of `python.exe` to run silently without a console window)*
+   - **Add arguments:** `main.py`
+   - **Start in:** `C:\path\to\torn_tracker` *(important so relative `.env` and state files resolve cleanly)*
+5. **Conditions & Settings tabs:**
+   - **Conditions:** Uncheck **Start the task only if the computer is on AC power** (recommended on laptops).
+   - **Settings:** Uncheck **Stop the task if it runs longer than 3 days**, and check **If the task fails, restart every: `1 minute`**.
+
+### Option B: Recommended — Cloud Hosting (No PC Required)
+For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incoming attack pings while your PC is off), host the tracker on a lightweight Linux VPS or cloud platform — such as **Oracle Cloud Always Free**, **Hetzner**, **DigitalOcean**, **Railway**, **Fly.io**, or an always-on **Raspberry Pi** — running inside `systemd` or `tmux`.
+
+- [Search Google: How to host a Python script 24/7 in the cloud](https://www.google.com/search?q=how+to+host+a+python+script+24%2F7+in+the+cloud)
+
+---
+
+## About the App (Features, Channel Routing & API Budget)
+
+### Core Features
+- **Museum Set-Completion Smart Flights:**
+  - Strictly prioritizes completing **13-item Plushie** and **11-item Flower** Museum sets (`10 Points / set`) rather than single-item resale.
+  - Sorts destinations strictly by `(owned ascending, caps_bars, -est_profit_per_minute, roundtrip_minutes)` so zero-stock bottleneck items always rank first.
+  - Detects dynamic carry capacity from `travelinventory` (with `perks` fallback, auto-adjusting between war mode and normal Excursion perks), locks durations to Airstrip timings, calculates **Cash-to-Carry** (`cost * travel_capacity`), filters Organized Crime & Ranked War flight conflicts, and flags flights returning past the 11:00 PM curfew.
+- **60-Second Pre-Landing YATA Briefing & Inbound Return Prep:**
+  - Forces an immediate YATA overseas stock check `<= 60s` before landing abroad so you get **Mug Guard + Buy Now + Restock Tick** alerts before touchdown.
+  - Warns `<= 60s` before landing back in Torn with high wallet cash (`>= $500,000`) so you can bank or vault safely.
+- **Ranked War Milestone Alerts & Smart Flight War Timer:**
+  - Persists per-war milestone alerts (`matched`, `24h`, `1h` urgent, `started` urgent) across restarts in `local_state.json` and displays an active Ranked War countdown & conflict banner on Smart Flight alerts.
+- **Incoming Attack Intel:**
+  - Seeds existing attack logs cleanly on startup (zero historical spam) and analyzes new incoming hits using built-in **Fair Fight reverse-engineering math**, plus optional **FFScouter** and **TornStats** spy lookups.
+- **Wealth, Bank & Survival Suite:**
+  - `$1M` Wallet Mug Guard, `7:00 AM` local Display Case collector & mug-safe Bazaar liquidation advisor (`< $2M` daily cap or solo mode), hourly `-2%` Bazaar reprice monitor, live **City Bank vs. Stock Benefit Block ROI Advisor**, Stock dividend alerts, Weekly `$2B` City Bank ETA tracking (including Bank, Faction Vault, Stocks & Wallet), Hospital exit countdowns, Faction Chain `< 90s` emergency alerts, Blood Extraction readiness, Low Empty Blood Bags (only when in Torn), Energy/Nerve full bars, Drug & Education reminders.
+
+### Discord Channel Routing Table
+
+| Logical Channel | `.env` Variable | Fallback Chain | Alerts Routed Here |
+| :--- | :--- | :--- | :--- |
+| `urgent` | `DISCORD_WEBHOOK_URGENT` | `DISCORD_WEBHOOK_URL` | Wallet Mug Guard, Hospital Exit (`15m`/`3m`/`30s`), Chain `< 90s`, 60s Pre-Landing & Landed Abroad, OC Imminent / No-Fly, 1h Bank Heads-Up, Bank Matured |
+| `travel` | `DISCORD_WEBHOOK_TRAVEL` | `DISCORD_WEBHOOK_URL` | Smart Flight picks & RW timer banner, Museum Arbitrage, Museum Sets Ready |
+| `finance` | `DISCORD_WEBHOOK_FINANCE` | `DISCORD_WEBHOOK_URL` | 24h Bank Heads-Up + ROI Advisor, Weekly Wealth & `$2B` ETA, Stock Dividend Ready, Hourly Bazaar Reprice, 7 AM Display Case & Liquidation Batch |
+| `combat` | `DISCORD_WEBHOOK_COMBAT` | `DISCORD_WEBHOOK_URGENT` -> `DISCORD_WEBHOOK_URL` | Incoming Attack Intel, Ranked War Milestones (`matched`, `24h`, `1h`, `started`) |
+| `status` | `DISCORD_WEBHOOK_STATUS` | `DISCORD_WEBHOOK_URL` | Energy/Nerve full bars, Drug/Education finished, Blood Draw Ready, Low Empty Blood Bags (in Torn), Dry-run Startup Test |
+
+### API Rate Limit & Testing
+- **API Budget:** Polls Torn every `120s` for account/OC/chain state (`30s` during fast-poll hospital/landing windows) and every `600s` for market/YATA/faction war scans, averaging ~**`5.70 req/min`** under the hard **`20 req/min`** rate-limiter cap (`0` extra Torn API calls for Ranked War milestones or Cash-to-Carry).
+- **Offline Unit Tests (79 tests):**
+  - **Windows:**
+    ```powershell
+    .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+    ```
+  - **Linux / macOS:**
+    ```bash
+    .venv/bin/python -m unittest discover -s tests -v
+    ```

@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.py[cod]
+*.log
+account_snapshot.json
+local_state.json
+*.tmp
+.vscode/
+.idea/
