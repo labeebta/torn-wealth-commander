@@ -301,26 +301,11 @@ class SmartFlightTests(unittest.TestCase):
         self.assertIn("Sleep hours (11 PM–6 AM)", desc)
         self.assertIn("Est. back ~1:51 AM", desc)
 
-    def test_get_next_restock_tick_marks(self) -> None:
-        t_12 = yata_client.get_next_restock_tick(datetime(2026, 12, 1, 14, 12, 0))
-        self.assertEqual(t_12["next_tick_str"], ":15")
-        self.assertEqual(t_12["minutes_until"], 3)
-
-        t_45 = yata_client.get_next_restock_tick(datetime(2026, 12, 1, 14, 45, 0))
-        self.assertEqual(t_45["next_tick_str"], ":00")
-        self.assertEqual(t_45["minutes_until"], 15)
-
-        t_58 = yata_client.get_next_restock_tick(datetime(2026, 12, 1, 14, 58, 0))
-        self.assertEqual(t_58["next_tick_str"], ":00")
-        self.assertEqual(t_58["minutes_until"], 2)
-
-        t_14_50 = yata_client.get_next_restock_tick(datetime(2026, 12, 1, 14, 14, 50))
-        self.assertEqual(t_14_50["next_tick_str"], ":15")
-        self.assertEqual(t_14_50["minutes_until"], 1)
-
-    def test_landed_abroad_embed_restock_tick_behavior(self) -> None:
+    def test_landed_abroad_embed_out_of_stock_behavior(self) -> None:
         now_ts = 1_800_000_000
-        tick_now = datetime(2026, 12, 1, 14, 42, 0)  # -> :45 in 3m
+        tick_now = datetime(2026, 12, 1, 14, 42, 0)
+
+        self.assertFalse(hasattr(yata_client, "get_next_restock_tick"))
 
         uk_partial_oos = yata_client.YataClient().parse_payload(
             {
@@ -350,8 +335,7 @@ class SmartFlightTests(unittest.TestCase):
         )
         self.assertTrue(rec_partial["ok"])
         self.assertFalse(rec_partial["all_out_of_stock"])
-        self.assertEqual(rec_partial["next_restock_tick"]["next_tick_str"], ":45")
-        self.assertEqual(rec_partial["next_restock_tick"]["minutes_until"], 3)
+        self.assertNotIn("next_restock_tick", rec_partial)
 
         sess1 = MagicMock()
         resp1 = MagicMock()
@@ -370,9 +354,10 @@ class SmartFlightTests(unittest.TestCase):
         payload1 = sess1.post.call_args.kwargs["json"]
         self.assertEqual(payload1["content"], "<@123456>")
         desc1 = payload1["embeds"][0]["description"]
-        self.assertIn("Out of stock: Heather — Next restock tick at :45 (in 3m)", desc1)
+        self.assertIn("Out of stock on YATA: Heather", desc1)
+        self.assertNotIn("restock", desc1.lower())
 
-        # All UK Museum items at 0 stock -> all_out_of_stock message
+        # All UK Museum items at 0 stock -> plain out of stock note on YATA
         uk_all_oos = yata_client.YataClient().parse_payload(
             {
                 "stocks": {
@@ -402,12 +387,10 @@ class SmartFlightTests(unittest.TestCase):
             abroad_buy_recommendation=rec_all_oos,
         )
         desc2 = sess1.post.call_args.kwargs["json"]["embeds"][0]["description"]
-        self.assertIn(
-            "All Museum items out of stock — Next restock tick at :45 (in 3m) (wait for tick or fly home)",
-            desc2,
-        )
+        self.assertIn("All Museum items out of stock on YATA", desc2)
+        self.assertNotIn("restock", desc2.lower())
 
-        # All UK Museum items in stock -> omit restock tick line cleanly
+        # All UK Museum items in stock -> omit out-of-stock note cleanly
         uk_all_in = yata_client.YataClient().parse_payload(
             {
                 "stocks": {
@@ -426,7 +409,7 @@ class SmartFlightTests(unittest.TestCase):
         rec_all_in = yata_client.recommend_abroad_buy(
             "United Kingdom", uk_all_in, points_market_price=33_000, now_dt=tick_now
         )
-        self.assertIsNone(rec_all_in["next_restock_tick"])
+        self.assertNotIn("next_restock_tick", rec_all_in)
         dn3 = discord_notifier.DiscordNotifier(
             webhook_url="https://example.invalid/hook", user_id="123456", session=sess1
         )
@@ -437,7 +420,7 @@ class SmartFlightTests(unittest.TestCase):
             abroad_buy_recommendation=rec_all_in,
         )
         desc3 = sess1.post.call_args.kwargs["json"]["embeds"][0]["description"]
-        self.assertNotIn("Next restock tick", desc3)
+        self.assertNotIn("restock", desc3.lower())
         self.assertNotIn("Out of stock", desc3)
 
     def test_exact_duration_oc_and_rw_flight_filtering(self) -> None:
@@ -686,7 +669,7 @@ class SmartFlightTests(unittest.TestCase):
             stale_yata = {"ok": True, "fresh_countries": {}, "stale_countries": []}
             main.last_landing_yata_refresh_ts = None
             with patch("main.render_dashboard"):
-                # 1. Outbound <= 60s -> fetches fresh YATA and puts #1 Recommended Buy + restock tick in alert
+                # 1. Outbound <= 60s -> fetches fresh YATA and puts #1 Recommended Buy + plain OOS note in alert
                 main.run_cycle(
                     mock_tc,
                     mock_yata,
@@ -705,7 +688,8 @@ class SmartFlightTests(unittest.TestCase):
                 self.assertIn("#1 Recommended Buy", desc_out)
                 self.assertIn("Nessie Plushie", desc_out)
                 self.assertIn("YATA age:", desc_out)
-                self.assertIn("Out of stock: Heather — Next restock tick at", desc_out)
+                self.assertIn("Out of stock on YATA: Heather", desc_out)
+                self.assertNotIn("restock", desc_out.lower())
 
                 # 2. Inbound <= 60s -> skips YATA fetch and shows Return Prep instead
                 dn._last_sent.clear()

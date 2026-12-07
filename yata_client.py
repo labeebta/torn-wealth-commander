@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -699,22 +698,6 @@ def recommend_smart_flights(
     }
 
 
-def get_next_restock_tick(now_dt: datetime | None = None) -> dict[str, Any]:
-    """Compute next Torn 15-minute overseas restock clock mark (:00, :15, :30, :45) strictly after now_dt."""
-    current_dt = datetime.now() if now_dt is None else now_dt
-    base_hour = current_dt.replace(minute=0, second=0, microsecond=0)
-    next_quarter_min = ((current_dt.minute // 15) + 1) * 15
-    next_tick_dt = base_hour + timedelta(minutes=next_quarter_min)
-    delta_seconds = max(1.0, (next_tick_dt - current_dt).total_seconds())
-    minutes_until = max(1, math.ceil(delta_seconds / 60.0))
-    next_tick_str = f":{next_tick_dt.minute:02d}"
-    return {
-        "next_tick_str": next_tick_str,
-        "minutes_until": minutes_until,
-        "countdown_label": f"Next restock tick at {next_tick_str} (in {minutes_until}m)",
-    }
-
-
 _COUNTRY_ALIASES: dict[str, str] = {
     "uk": "uni",
     "united kingdom": "uni",
@@ -760,6 +743,7 @@ def recommend_abroad_buy(
     has_bazaar: bool = True,
 ) -> dict[str, Any]:
     """Summarize in-stock vs out-of-stock tracked items in current country (Museum Sets or Direct Resale)."""
+    del now_dt
     country_code = _resolve_country_code(destination)
     country_name = (
         config.YATA_COUNTRY_NAMES.get(country_code, destination or "Unknown")
@@ -779,7 +763,6 @@ def recommend_abroad_buy(
             "in_stock": [],
             "out_of_stock": [],
             "all_out_of_stock": False,
-            "next_restock_tick": None,
         }
 
     fresh_countries = yata_data.get("fresh_countries") or {}
@@ -796,7 +779,6 @@ def recommend_abroad_buy(
             "in_stock": [],
             "out_of_stock": [],
             "all_out_of_stock": False,
-            "next_restock_tick": None,
         }
 
     pt_price = (
@@ -880,7 +862,6 @@ def recommend_abroad_buy(
     out_of_stock.sort(key=lambda x: x["name"])
 
     all_out_of_stock = bool(not in_stock and out_of_stock)
-    next_restock_tick = get_next_restock_tick(now_dt=now_dt) if out_of_stock else None
 
     return {
         "ok": True,
@@ -894,5 +875,4 @@ def recommend_abroad_buy(
         "in_stock": in_stock,
         "out_of_stock": out_of_stock,
         "all_out_of_stock": all_out_of_stock,
-        "next_restock_tick": next_restock_tick,
     }

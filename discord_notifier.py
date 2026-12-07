@@ -133,7 +133,7 @@ def _build_abroad_buy_lines(
     buy_label: str = "Buy Now",
     include_age: bool = False,
 ) -> list[str]:
-    """Build in-stock recommendation + out-of-stock restock tick lines without redundant calls."""
+    """Build in-stock recommendation + plain YATA out-of-stock note without redundant calls."""
     rec = abroad_rec
     if rec is None and isinstance(yata_data, dict) and yata_data.get("ok"):
         pt_price = arbitrage_data.get("point_price") if isinstance(arbitrage_data, dict) else None
@@ -163,14 +163,12 @@ def _build_abroad_buy_lines(
                 f"@ {_fmt_money(top_buy.get('cost'))}{owned_part}{museum_part}{age_part}"
             )
         if out_of_stock:
-            tick = rec.get("next_restock_tick") or yata_client.get_next_restock_tick()
-            tick_str = f"Next restock tick at {tick['next_tick_str']} (in {tick['minutes_until']}m)"
             item_noun = "items" if str(rec.get("valuation_mode") or "") == "direct_resale" else "Museum items"
             if rec.get("all_out_of_stock"):
-                lines.append(f"All {item_noun} out of stock — {tick_str} (wait for tick or fly home)")
+                lines.append(f"All {item_noun} out of stock on YATA")
             else:
                 oos_names = ", ".join(str(it["name"]) for it in out_of_stock)
-                lines.append(f"Out of stock: {oos_names} — {tick_str}")
+                lines.append(f"Out of stock on YATA: {oos_names}")
     return lines
 
 
@@ -214,6 +212,14 @@ class DiscordNotifier:
     def resolve_webhook_url(self, channel: str = "status") -> str:
         """Resolve webhook URL for a logical channel with safe fallback."""
         ch = str(channel or "status").strip().lower()
+        if ch in ("default", "general"):
+            if self.webhook_url:
+                return self.webhook_url
+            for fallback_ch in ("status", "urgent", "travel", "finance", "combat"):
+                url = self.channel_webhooks.get(fallback_ch)
+                if url:
+                    return url
+            return ""
         if ch == "combat":
             return (
                 self.channel_webhooks.get("combat")
@@ -298,6 +304,7 @@ class DiscordNotifier:
         yata_data: dict[str, Any] | None = None,
         arbitrage_data: dict[str, Any] | None = None,
         avg_rpm: float | None = None,
+        channel: str = "status",
     ) -> bool:
         """Send a startup verification embed showing initial connection and $2B Bank status."""
         fields: list[dict[str, Any]] = []
@@ -386,7 +393,7 @@ class DiscordNotifier:
             fields=fields,
             urgent=False,
             bypass_cooldown=True,
-            channel="status",
+            channel=channel,
         )
 
     def send_bazaar_reprice_alert(self, bazaar_report: dict[str, Any]) -> bool:

@@ -1286,6 +1286,7 @@ def run_dry_run(no_discord: bool = False) -> int:
             yata_data=yata_data,
             arbitrage_data=arbitrage_data,
             avg_rpm=rpm_est["total_rpm"],
+            channel="default",
         )
 
     print(

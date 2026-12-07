@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import config
 import discord_notifier
+import main
 
 
 def _make_notifier(
@@ -116,10 +117,19 @@ class MultiChannelRoutingAndBloodBagGuardTests(unittest.TestCase):
         self.assertEqual(dn_full.resolve_webhook_url("finance"), "https://discord.invalid/finance")
         self.assertEqual(dn_full.resolve_webhook_url("combat"), "https://discord.invalid/combat")
         self.assertEqual(dn_full.resolve_webhook_url("status"), "https://discord.invalid/status")
+        self.assertEqual(dn_full.resolve_webhook_url("default"), "https://discord.invalid/default")
+        self.assertEqual(dn_full.resolve_webhook_url("general"), "https://discord.invalid/default")
         self.assertEqual(
             dn_full.get_channel_routing_summary(),
             {"urgent": "dedicated", "travel": "dedicated", "finance": "dedicated", "combat": "dedicated", "status": "dedicated"},
         )
+
+        # 1b. 'default' / 'general' falls back to any configured webhook if DISCORD_WEBHOOK_URL is blank
+        dn_no_def, _ = _make_notifier(
+            default_url="",
+            channel_webhooks={"urgent": "https://discord.invalid/urgent", "status": ""},
+        )
+        self.assertEqual(dn_no_def.resolve_webhook_url("default"), "https://discord.invalid/urgent")
 
         # 2. Combat falls back to urgent -> default when combat is blank
         dn_combat_fb, _ = _make_notifier(
@@ -225,10 +235,57 @@ class MultiChannelRoutingAndBloodBagGuardTests(unittest.TestCase):
         )
         self.assertEqual(sess.post.call_args.args[0], channels["combat"])
 
-        # Status startup embed -> 'status'
+        # Status startup embed -> 'status' (live startup) vs 'default' (dry-run)
         sess.post.reset_mock()
         dn.send_startup_test()
         self.assertEqual(sess.post.call_args.args[0], channels["status"])
+
+        sess.post.reset_mock()
+        dn.send_startup_test(channel="default")
+        self.assertEqual(sess.post.call_args.args[0], "https://discord.invalid/default")
+
+    def test_dry_run_routes_test_embed_to_default_webhook(self) -> None:
+        prof = _sample_profile()
+        prof["organized_crime"] = {"ok": True, "active": False, "suppress_overseas_alerts": False}
+        mock_tc = MagicMock()
+        mock_tc.rate_limiter.requests_in_window.return_value = 3
+        mock_dn = MagicMock()
+        mock_dn.get_channel_routing_summary.return_value = {
+            ch: "dedicated" for ch in ("urgent", "travel", "finance", "combat", "status")
+        }
+        mock_dn.send_startup_test.return_value = True
+
+        with (
+            patch("main.config.validate_config", return_value=[]),
+            patch("main.config.SNAPSHOT_PATH", new=MagicMock(exists=lambda: True, stat=lambda: MagicMock(st_size=10))),
+            patch("main.TornClient", return_value=mock_tc),
+            patch("main.YataClient", return_value=MagicMock()),
+            patch("main.DiscordNotifier", return_value=mock_dn),
+            patch("main.LocalStateStore", return_value=MagicMock()),
+            patch(
+                "main.run_cycle",
+                return_value=(
+                    prof,
+                    {"stocks_summary": {"ok": True, "holdings_count": 0, "total_value": 0, "ready_count": 0, "holdings": []}, "bank_rates": {"ok": True}},
+                    {"sets": {}, "blood_bags": {}, "point_price": 33_000},
+                    {"ok": True, "fresh_countries": {}},
+                    {"empty_blood_bags": 50},
+                    {"ok": True, "flagged": [], "total_listings": 0, "api_lookups": 0},
+                    {"ok": True, "recommendations": [], "skipped_surplus": []},
+                    {"ok": True, "missing_items": [], "total_display_unique": 0, "total_inventory_unique": 0},
+                    {"ok": True, "batch_items": [], "candidate_count": 0, "total_unlockable_cash": 0},
+                    {"available": False},
+                    {"ok": False},
+                    [],
+                    0.0,
+                    None,
+                ),
+            ),
+        ):
+            rc = main.run_dry_run(no_discord=False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_dn.send_startup_test.call_args.kwargs.get("channel"), "default")
 
         # validate_config() succeeds with blank DISCORD_USER_ID when TORN_API_KEY and one webhook exist
         with (
