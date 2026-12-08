@@ -354,6 +354,9 @@ class SmartFlightTests(unittest.TestCase):
         payload1 = sess1.post.call_args.kwargs["json"]
         self.assertEqual(payload1["content"], "<@123456>")
         desc1 = payload1["embeds"][0]["description"]
+        self.assertIn("**Wallet at Risk:** $0", desc1)
+        self.assertIn("Carry: $2,600", desc1)
+        self.assertIn("YATA age:", desc1)
         self.assertIn("Out of stock on YATA: Heather", desc1)
         self.assertNotIn("restock", desc1.lower())
 
@@ -685,13 +688,16 @@ class SmartFlightTests(unittest.TestCase):
                 )
                 mock_yata.fetch_abroad_stocks.assert_called_once()
                 desc_out = sess.post.call_args_list[0].kwargs["json"]["embeds"][0]["description"]
+                self.assertIn("Arriving at **United Kingdom** in **45s**. Buy stock and fly back immediately!", desc_out)
+                self.assertIn("**Wallet at Risk:** $0", desc_out)
                 self.assertIn("#1 Recommended Buy", desc_out)
                 self.assertIn("Nessie Plushie", desc_out)
+                self.assertIn("Carry: $2,600", desc_out)
                 self.assertIn("YATA age:", desc_out)
                 self.assertIn("Out of stock on YATA: Heather", desc_out)
                 self.assertNotIn("restock", desc_out.lower())
 
-                # 2. Inbound <= 60s -> skips YATA fetch and shows Return Prep instead
+                # 2. Inbound <= 60s -> skips YATA fetch and shows inbound-accurate Torn line + Return Prep
                 dn._last_sent.clear()
                 with patch.object(store, "should_run_daily_display_check", return_value=True):
                     main.run_cycle(
@@ -710,6 +716,8 @@ class SmartFlightTests(unittest.TestCase):
                     )
                 mock_yata.fetch_abroad_stocks.assert_called_once()
                 desc_in = sess.post.call_args.kwargs["json"]["embeds"][0]["description"]
+                self.assertIn("Arriving home in **Torn** in **45s**. Prepare to bank cash and spend bars!", desc_in)
+                self.assertNotIn("Buy stock and fly back immediately!", desc_in)
                 self.assertNotIn("Nessie Plushie", desc_in)
                 self.assertIn("Return Prep (Torn):", desc_in)
                 self.assertIn("7 AM Daily Display/Liquidation queued", desc_in)

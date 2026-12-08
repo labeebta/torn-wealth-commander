@@ -26,7 +26,7 @@ Automated Torn City wealth, travel, war, and survival companion with Discord web
 | `DISCORD_WEBHOOK_TRAVEL` | Optional | Dedicated webhook for Smart Flights & Museum alerts (falls back to `DISCORD_WEBHOOK_URL` if blank). |
 | `DISCORD_WEBHOOK_FINANCE` | Optional | Dedicated webhook for Bank, Stocks, Bazaar & Display alerts (falls back to `DISCORD_WEBHOOK_URL` if blank). |
 | `DISCORD_WEBHOOK_COMBAT` | Optional | Dedicated webhook for Incoming Attack Intel & Ranked War alerts (falls back `COMBAT -> URGENT -> DISCORD_WEBHOOK_URL` if blank). |
-| `DISCORD_WEBHOOK_STATUS` | Optional | Dedicated webhook for bars, cooldowns, blood bags & startup pings (falls back to `DISCORD_WEBHOOK_URL` if blank). |
+| `DISCORD_WEBHOOK_STATUS` | Optional | Dedicated webhook for bars, cooldowns & blood bags (falls back to `DISCORD_WEBHOOK_URL` if blank). |
 | `DISCORD_USER_ID` | Optional | Enables `<@ID>` `@mention` pings on urgent alerts (leave blank to disable pings cleanly). |
 | `FFSCOUTER_API_KEY` | Optional | Extra attacker stat estimates from FFScouter (Fair Fight math still runs if blank). |
 | `TORNSTATS_API_KEY` | Optional | Extra attacker spy reports from TornStats (Fair Fight math still runs if blank). |
@@ -157,7 +157,7 @@ For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incom
   - Calculates **Cash-to-Carry** (`cost * travel_capacity`), filters Organized Crime & Ranked War flight conflicts, and flags flights overlapping your configured sleep curfew.
 - **60-Second Pre-Landing YATA Briefing & Inbound Return Prep:**
   - Forces an immediate YATA overseas stock check `<= 60s` before landing abroad so you get **Mug Guard + Buy Now** alerts before touchdown.
-  - Warns `<= 60s` before landing back in Torn with high wallet cash (`>= $500,000`) so you can bank or vault safely.
+  - Warns `<= 60s` before landing back in Torn with high wallet cash (`>= $1,000,000`) so you can bank or vault safely.
 - **Ranked War Milestone Alerts & Smart Flight War Timer:**
   - Persists per-war milestone alerts (`matched`, `24h`, `1h` urgent, `started` urgent) across restarts in `local_state.json` and displays an active Ranked War countdown & conflict banner on Smart Flight alerts.
 - **Incoming Attack Intel:**
@@ -173,12 +173,12 @@ For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incom
 | `travel` | `DISCORD_WEBHOOK_TRAVEL` | `DISCORD_WEBHOOK_URL` | Smart Flight picks & RW timer banner, Museum Arbitrage, Museum Sets Ready |
 | `finance` | `DISCORD_WEBHOOK_FINANCE` | `DISCORD_WEBHOOK_URL` | 24h Bank Heads-Up + ROI Advisor, Weekly Wealth & `$2B` ETA, Stock Dividend Ready, Hourly Bazaar Reprice, 7 AM Display Case & Liquidation Batch |
 | `combat` | `DISCORD_WEBHOOK_COMBAT` | `DISCORD_WEBHOOK_URGENT` -> `DISCORD_WEBHOOK_URL` | Incoming Attack Intel, Ranked War Milestones (`matched`, `24h`, `1h`, `started`) |
-| `status` | `DISCORD_WEBHOOK_STATUS` | `DISCORD_WEBHOOK_URL` | Energy/Nerve full bars, Drug/Education finished, Blood Draw Ready, Low Empty Blood Bags (in Torn), Live Startup Verification |
-| `default` / `general` | `DISCORD_WEBHOOK_URL` | Any configured webhook if blank | `--dry-run` Test Embed & global fallback for any unconfigured channel |
+| `status` | `DISCORD_WEBHOOK_STATUS` | `DISCORD_WEBHOOK_URL` | Energy/Nerve full bars, Drug/Education finished, Blood Draw Ready, Low Empty Blood Bags (in Torn) |
+| `default` / `general` | `DISCORD_WEBHOOK_URL` | Any configured webhook if blank | Live Worker Startup & `--dry-run` Test Embeds, plus global fallback for any unconfigured channel |
 
 ### API Rate Limit & Testing
 - **API Budget:** Polls Torn every `120s` for account/OC/chain state (`30s` during fast-poll hospital/landing windows) and every `600s` for market/YATA/faction war scans, averaging ~**`5.70 req/min`** under the hard **`20 req/min`** rate-limiter cap (`0` extra Torn API calls for Ranked War milestones, Cash-to-Carry, or auto-detected unlocks and travel method).
-- **Offline Unit Tests (85 tests):**
+- **Offline Unit Tests (97 tests):**
   - **Windows:**
     ```powershell
     .\.venv\Scripts\python.exe -m unittest discover -s tests -v

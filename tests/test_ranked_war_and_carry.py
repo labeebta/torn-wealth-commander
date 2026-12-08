@@ -304,6 +304,36 @@ class TestRankedWarAndCarry(unittest.TestCase):
             )
             self.assertEqual(dn3.evaluate_and_notify(prof_new_war, {}, {"ok": False}, state_store=store3), ["rw_matched"])
 
+    def test_mid_countdown_ranked_war_sends_single_most_urgent_embed_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "local_state.json"
+            store = local_state.LocalStateStore(state_path)
+            session = MagicMock()
+            resp = MagicMock()
+            resp.status_code = 204
+            session.post.return_value = resp
+            dn = discord_notifier.DiscordNotifier(
+                webhook_url="https://example.invalid/default",
+                user_id="987654",
+                session=session,
+                channel_webhooks={"combat": "https://example.invalid/combat"},
+            )
+            prof_1h_cold_start = _rw_profile(
+                rw_id=9901,
+                rw_opponent_name="Blitzkrieg",
+                rw_start_ts=1_800_001_800,
+                rw_time_left_seconds=1800,
+                rw_is_upcoming=True,
+                rw_is_active=False,
+                state_label="upcoming",
+            )
+            sent = dn.evaluate_and_notify(prof_1h_cold_start, {}, {"ok": False}, state_store=store)
+            self.assertEqual(sent, ["rw_1h"])
+            self.assertEqual(session.post.call_count, 1)
+            self.assertEqual(store.get_notified_rw_milestones(9901), ["matched", "24h", "1h"])
+            # Next cycle must not back-fire matched or 24h
+            self.assertEqual(dn.evaluate_and_notify(prof_1h_cold_start, {}, {"ok": False}, state_store=store), [])
+
     def test_smart_flight_rw_banner_and_dynamic_cash_to_carry(self) -> None:
         yata_data = _sample_yata_short_and_long()
         owned = {258: 0, 618: 0, 277: 0}

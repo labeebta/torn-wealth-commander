@@ -220,6 +220,23 @@ def should_run_display_poll(
     )
 
 
+def should_run_daily_liquidation_poll(
+    state_store: LocalStateStore,
+    profile: dict[str, Any] | None = None,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Return True once per local day at >=7 AM when Bazaar is owned and in Torn (independent of Display Case)."""
+    if not _get_profile_unlocks(profile)["has_bazaar"]:
+        return False
+    if is_in_fast_poll_window(profile) or not _is_profile_in_torn(profile):
+        return False
+    return state_store.should_run_daily_display_check(
+        now_dt=now_dt,
+        target_hour=config.DAILY_DISPLAY_LIQUIDATION_HOUR,
+        target_minute=config.DAILY_DISPLAY_LIQUIDATION_MINUTE,
+    )
+
+
 def _seconds_until_next_daily_display(
     state_store: LocalStateStore,
     now_dt: datetime | None = None,
@@ -626,17 +643,21 @@ def run_cycle(
     if send_alerts:
         if not _is_profile_in_torn(profile):
             run_bazaar = False
-            run_display = False
+            run_display_task = False
+            run_liquidation_task = False
         else:
             if not run_bazaar and should_run_bazaar_poll(last_bazaar_poll_mono, time.monotonic(), profile):
                 run_bazaar = True
-            if not run_display and should_run_display_poll(state_store, profile):
-                run_display = True
+            daily_disp_due = run_display or should_run_display_poll(state_store, profile)
+            daily_liq_due = daily_disp_due or should_run_daily_liquidation_poll(state_store, profile)
+            run_display_task = bool(daily_disp_due and allow_display)
+            run_liquidation_task = bool(daily_liq_due and allow_bazaar)
+    else:
+        run_display_task = bool(run_display and allow_display)
+        run_liquidation_task = bool(run_display and allow_bazaar)
 
     if not allow_bazaar:
         run_bazaar = False
-    if not allow_display:
-        run_display = False
 
     if run_markets or cached_market_data is None or cached_arbitrage_data is None or cached_yata_data is None:
         travel_method = _detect_travel_method(profile)
@@ -827,11 +848,11 @@ def run_cycle(
         bazaar_report = cached_bazaar_report
         bazaar_poll_mono = last_bazaar_poll_mono
 
-    if run_display:
+    if run_display_task:
         display_report = display_collector.run_display_case_check(torn_client)
         if display_report.get("ok") and display_report.get("empty_blood_bags") is not None:
             bag_state = state_store.sync_empty_blood_bags_from_api(display_report["empty_blood_bags"])
-        if display_report.get("ok") and allow_bazaar:
+        if display_report.get("ok") and run_liquidation_task:
             liquidation_report = liquidation_advisor.run_liquidation_check(
                 torn_client,
                 display_report.get("inventory_items") or [],
@@ -846,6 +867,29 @@ def run_cycle(
         else:
             liquidation_report = cached_liquidation_report if allow_bazaar else None
         cycle_mode = f"{cycle_mode}+DISPLAY"
+    elif run_liquidation_task:
+        display_report = None
+        inv_res = torn_client.fetch_inventory(config.INVENTORY_CATEGORIES)
+        if inv_res.get("ok"):
+            if inv_res.get("empty_blood_bags") is not None:
+                bag_state = state_store.sync_empty_blood_bags_from_api(inv_res["empty_blood_bags"])
+            disp_items = (profile.get("items") or {}).get("display") or [] if unlocks["has_display_case"] else []
+            liquidation_report = liquidation_advisor.run_liquidation_check(
+                torn_client,
+                inv_res.get("items") or [],
+                disp_items,
+            )
+            if send_alerts:
+                state_store.mark_daily_display_ran()
+        else:
+            liquidation_report = {
+                "ok": False,
+                "permission_error": bool(inv_res.get("permission_error")),
+                "error": inv_res.get("error") or "Inventory fetch failed",
+                "candidate_count": 0,
+                "batch_items": [],
+            }
+        cycle_mode = f"{cycle_mode}+LIQUIDATION"
     else:
         display_report = cached_display_report if allow_display else None
         liquidation_report = cached_liquidation_report if allow_bazaar else None
@@ -893,7 +937,7 @@ def run_cycle(
     return_prep_ctx: dict[str, Any] | None = None
     if is_inbound_prelanding:
         return_prep_ctx = {
-            "pending_daily_display": allow_display and state_store.should_run_daily_display_check(),
+            "pending_daily_display": (allow_display or allow_bazaar) and state_store.should_run_daily_display_check(),
             "pending_bazaar": allow_bazaar and (
                 bazaar_poll_mono is None
                 or (time.monotonic() - bazaar_poll_mono) >= config.BAZAAR_POLL_SECONDS
@@ -908,8 +952,8 @@ def run_cycle(
             bag_state=bag_state,
             bazaar_report=bazaar_report if run_bazaar else None,
             flight_recommendation=flight_recommendation,
-            display_report=display_report if run_display else None,
-            liquidation_report=liquidation_report if run_display else None,
+            display_report=display_report if run_display_task else None,
+            liquidation_report=liquidation_report if run_liquidation_task else None,
             ready_museum_sets=ready_museum_sets,
             weekly_report=weekly_report if run_weekly else None,
             abroad_buy_recommendation=abroad_buy_rec,
@@ -917,6 +961,8 @@ def run_cycle(
             roi_report=roi_report,
             return_prep_context=return_prep_ctx,
             state_store=state_store,
+            market_items=market_data.get("items") if isinstance(market_data, dict) else None,
+            owned_counts=owned_counts,
         )
         if send_alerts
         else []
@@ -1287,6 +1333,7 @@ def run_dry_run(no_discord: bool = False) -> int:
             arbitrage_data=arbitrage_data,
             avg_rpm=rpm_est["total_rpm"],
             channel="default",
+            is_dry_run=True,
         )
 
     print(
@@ -1454,7 +1501,9 @@ def run_worker(no_discord: bool = False) -> int:
         cycle_start = time.monotonic()
         run_markets = should_run_market_poll(last_market_poll, cycle_start, cached_profile)
         run_bazaar = should_run_bazaar_poll(last_bazaar_poll, cycle_start, cached_profile)
-        run_display = should_run_display_poll(state_store, cached_profile)
+        run_display = should_run_display_poll(state_store, cached_profile) or should_run_daily_liquidation_poll(
+            state_store, cached_profile
+        )
         run_weekly = should_run_weekly_poll(state_store, cached_profile)
 
         try:
@@ -1501,6 +1550,7 @@ def run_worker(no_discord: bool = False) -> int:
                     yata_data=cached_yata_data,
                     arbitrage_data=cached_arbitrage_data,
                     avg_rpm=rpm_est["total_rpm"],
+                    channel="default",
                 )
                 startup_sent = True
         except KeyboardInterrupt:

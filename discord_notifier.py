@@ -38,21 +38,35 @@ def _fmt_duration(seconds: int) -> str:
     return f"{secs}s"
 
 
+def _fmt_hour_12h_clock(hour: int) -> str:
+    """Format an integer hour (0-23) cleanly as '11:00 PM' or '6:00 AM'."""
+    h = int(hour) % 24
+    suffix = "AM" if h < 12 else "PM"
+    h12 = h % 12 or 12
+    return f"{h12}:00 {suffix}"
+
+
 def _fmt_curfew_suffix(flight: dict[str, Any]) -> str:
-    """Format estimated return time and 11 PM – 6 AM curfew warning suffix for flight displays."""
+    """Format estimated return time and configurable sleep curfew warning suffix for flight displays."""
     est_time = flight.get("est_return_time")
+    start_h = config.SLEEP_START_HOUR
+    end_h = config.SLEEP_END_HOUR
+    if start_h == end_h:
+        return f" | Est. back ~{est_time}" if est_time else ""
+    start_clock = _fmt_hour_12h_clock(start_h)
+    window_label = f"{yata_client._format_hour_short_12h(start_h)}–{yata_client._format_hour_short_12h(end_h)}"
     if flight.get("misses_curfew"):
         warn = flight.get("curfew_warning") or (
-            f"Won't reach Torn by 11:00 PM (Est. back ~{est_time})"
+            f"Won't reach Torn by {start_clock} (Est. back ~{est_time})"
             if est_time
-            else "Won't reach Torn by 11:00 PM"
+            else f"Won't reach Torn by {start_clock}"
         )
         return f" | ⚠️ {warn}"
     if flight.get("in_sleep_window"):
         warn = flight.get("curfew_warning") or (
-            f"Sleep hours (11 PM–6 AM) — Est. back ~{est_time}"
+            f"Sleep hours ({window_label}) — Est. back ~{est_time}"
             if est_time
-            else "Sleep hours (11 PM–6 AM)"
+            else f"Sleep hours ({window_label})"
         )
         return f" | ⚠️ {warn}"
     if est_time:
@@ -132,12 +146,26 @@ def _build_abroad_buy_lines(
     arbitrage_data: dict[str, Any] | None,
     buy_label: str = "Buy Now",
     include_age: bool = False,
+    museum_unlocked: bool = True,
+    has_bazaar: bool = True,
+    market_items: dict[int, dict[str, Any]] | None = None,
+    owned_counts: dict[int, int] | None = None,
+    travel_capacity: int = config.TRAVEL_CAPACITY,
 ) -> list[str]:
     """Build in-stock recommendation + plain YATA out-of-stock note without redundant calls."""
     rec = abroad_rec
     if rec is None and isinstance(yata_data, dict) and yata_data.get("ok"):
         pt_price = arbitrage_data.get("point_price") if isinstance(arbitrage_data, dict) else None
-        rec = yata_client.recommend_abroad_buy(dest, yata_data, points_market_price=pt_price)
+        rec = yata_client.recommend_abroad_buy(
+            dest,
+            yata_data,
+            owned_counts=owned_counts,
+            points_market_price=pt_price,
+            travel_capacity=travel_capacity,
+            market_items=market_items,
+            museum_unlocked=museum_unlocked,
+            has_bazaar=has_bazaar,
+        )
 
     lines: list[str] = []
     if isinstance(rec, dict) and rec.get("ok") and rec.get("has_yata_data"):
@@ -145,22 +173,28 @@ def _build_abroad_buy_lines(
         out_of_stock = rec.get("out_of_stock") or []
         if in_stock:
             top_buy = in_stock[0]
-            owned_part = f" | You own: **{top_buy['owned']}**" if top_buy.get("owned") is not None else ""
-            val_label = (
-                "Direct Resale Est."
-                if str(top_buy.get("valuation_mode") or rec.get("valuation_mode") or "") == "direct_resale"
-                else "Museum Set Est."
+            is_direct = str(top_buy.get("valuation_mode") or rec.get("valuation_mode") or "") == "direct_resale"
+            owned_part = (
+                ""
+                if is_direct
+                else (f" | You own: **{top_buy['owned']}**" if top_buy.get("owned") is not None else "")
             )
+            val_label = "Direct Resale Est." if is_direct else "Museum Set Est."
             museum_part = (
                 f" | {val_label}: +{_fmt_money(top_buy.get('est_profit_per_trip'))}/trip"
                 if top_buy.get("est_profit_per_trip") is not None
                 else ""
             )
+            eff_cap = int(rec.get("travel_capacity") or top_buy.get("travel_capacity") or travel_capacity)
+            carry_cost = top_buy.get("cash_to_carry")
+            if carry_cost is None and top_buy.get("cost") is not None:
+                carry_cost = int(int(top_buy["cost"]) * eff_cap)
+            carry_part = f" | Carry: {_fmt_money(carry_cost)}" if carry_cost is not None else ""
             age_secs = top_buy.get("age_seconds") if top_buy.get("age_seconds") is not None else rec.get("age_seconds")
             age_part = f" | YATA age: **{_fmt_duration(int(age_secs))}**" if (include_age and age_secs is not None) else ""
             lines.append(
                 f"**{buy_label}:** **{top_buy['name']}** — Stock: **{top_buy['quantity']:,}** "
-                f"@ {_fmt_money(top_buy.get('cost'))}{owned_part}{museum_part}{age_part}"
+                f"@ {_fmt_money(top_buy.get('cost'))}{carry_part}{owned_part}{museum_part}{age_part}"
             )
         if out_of_stock:
             item_noun = "items" if str(rec.get("valuation_mode") or "") == "direct_resale" else "Museum items"
@@ -304,7 +338,8 @@ class DiscordNotifier:
         yata_data: dict[str, Any] | None = None,
         arbitrage_data: dict[str, Any] | None = None,
         avg_rpm: float | None = None,
-        channel: str = "status",
+        channel: str = "default",
+        is_dry_run: bool = False,
     ) -> bool:
         """Send a startup verification embed showing initial connection and $2B Bank status."""
         fields: list[dict[str, Any]] = []
@@ -353,16 +388,18 @@ class DiscordNotifier:
                     "inline": True,
                 }
             )
-            fields.append(
-                {
-                    "name": "Museum Net Profit (10 pts)",
-                    "value": (
-                        f"Plushies: {_fmt_money(plushie.get('net_profit'))}\n"
-                        f"Flowers: {_fmt_money(flower.get('net_profit'))}"
-                    ),
-                    "inline": True,
-                }
-            )
+            museum_unlocked = bool(((profile or {}).get("unlocks") or {}).get("museum_unlocked", True))
+            if museum_unlocked:
+                fields.append(
+                    {
+                        "name": "Museum Net Profit (10 pts)",
+                        "value": (
+                            f"Plushies: {_fmt_money(plushie.get('net_profit'))}\n"
+                            f"Flowers: {_fmt_money(flower.get('net_profit'))}"
+                        ),
+                        "inline": True,
+                    }
+                )
         if yata_data:
             fresh_cnt = len(yata_data.get("fresh_countries") or {})
             stale_cnt = len(yata_data.get("stale_countries") or [])
@@ -382,9 +419,14 @@ class DiscordNotifier:
         fields.append({"name": "API Cadence", "value": rate_text, "inline": True})
         fields.append({"name": "Racing Module", "value": f"ENABLE_RACING = {config.ENABLE_RACING}", "inline": True})
 
+        title = (
+            "Wealth Commander Online — Dry-Run Verified"
+            if is_dry_run
+            else "Wealth Commander Online — Live Worker Started"
+        )
         return self.send_embed(
             alert_key="startup_test",
-            title="Wealth Commander Online — Dry-Run / Startup Verified",
+            title=title,
             description=(
                 "Torn API v2, OC Monitor, YATA travel export, Museum arbitrage, and Discord alerts "
                 "are active. Objective: **$2,000,000,000 City Bank** -> **Upgraded PI**."
@@ -472,11 +514,12 @@ class DiscordNotifier:
             if (is_direct and flight_rec.get("has_bazaar", True))
             else (" *(-5% Item Market fee)*" if is_direct else "")
         )
+        owned_str_top = "" if is_direct else f" ({owned_label})"
         lines = [
             f"*{mode_label}{fee_note}*",
             f"**#1 Recommended Flight: {top_pick['country_name']}**",
             (
-                f"-> **{top_pick['name']}** ({owned_label}){top_profit_str} | "
+                f"-> **{top_pick['name']}**{owned_str_top}{top_profit_str} | "
                 f"Stock: **{top_pick['quantity']:,}** @ {_fmt_money(top_pick['cost'])} | "
                 f"Carry: {_fmt_money(top_carry)} "
                 f"({_fmt_duration(top_pick['age_seconds'])} ago){top_curfew}{top_bar_warn}"
@@ -489,6 +532,7 @@ class DiscordNotifier:
             lines.append("**Runner-Up Destinations:**")
             for idx, ru in enumerate(runner_ups, start=2):
                 ru_owned = f"You own: **{ru['owned']}**" if ru.get("owned") is not None else "Owned: N/A"
+                ru_owned_str = "" if is_direct else f" ({ru_owned})"
                 ru_profit_str = _fmt_flight_profit_summary(ru, bold=False)
                 ru_curfew = _fmt_curfew_suffix(ru)
                 ru_bar_warn = _fmt_bar_warning_suffix(ru)
@@ -498,7 +542,7 @@ class DiscordNotifier:
                     else int(int(ru.get("cost") or 0) * cap)
                 )
                 lines.append(
-                    f"{idx}. **{ru['country_name']}** — {ru['name']} ({ru_owned}){ru_profit_str} | "
+                    f"{idx}. **{ru['country_name']}** — {ru['name']}{ru_owned_str}{ru_profit_str} | "
                     f"Stock: **{ru['quantity']:,}** @ {_fmt_money(ru['cost'])} | "
                     f"Carry: {_fmt_money(ru_carry)} "
                     f"({_fmt_duration(ru['age_seconds'])} ago){ru_curfew}{ru_bar_warn}"
@@ -892,6 +936,8 @@ class DiscordNotifier:
         roi_report: dict[str, Any] | None = None,
         return_prep_context: dict[str, Any] | None = None,
         state_store: Any | None = None,
+        market_items: dict[int, dict[str, Any]] | None = None,
+        owned_counts: dict[int, int] | None = None,
     ) -> list[str]:
         """Evaluate all urgent and standard wealth/safety/OC/blood alerts and return keys sent."""
         sent: list[str] = []
@@ -961,15 +1007,13 @@ class DiscordNotifier:
 
         # 1. URGENT: Flight landing in <= 60s or already landed abroad (mug protection)
         wallet = int(money.get("wallet") or 0)
+        eff_travel_cap = int(profile.get("travel_capacity") or travel.get("travel_capacity") or config.TRAVEL_CAPACITY)
         if travel.get("is_landing_soon"):
             dest = travel.get("destination")
-            landing_lines = [
-                (
-                    f"Arriving at **{dest}** in "
-                    f"**{travel.get('time_left')}s**. Buy stock and fly back immediately!"
-                )
-            ]
             if str(dest or "").strip().lower() == "torn":
+                landing_lines = [
+                    f"Arriving home in **Torn** in **{travel.get('time_left')}s**. Prepare to bank cash and spend bars!"
+                ]
                 prep_items: list[str] = []
                 prep_ctx = return_prep_context or {}
                 if prep_ctx.get("pending_daily_display"):
@@ -991,6 +1035,10 @@ class DiscordNotifier:
                 else:
                     landing_lines.append("**Return Prep (Torn):** Arriving home — check bars and vault on landing.")
             else:
+                landing_lines = [
+                    f"Arriving at **{dest}** in **{travel.get('time_left')}s**. Buy stock and fly back immediately!",
+                    f"**Wallet at Risk:** {_fmt_money(wallet)}",
+                ]
                 landing_lines.extend(
                     _build_abroad_buy_lines(
                         dest,
@@ -999,6 +1047,11 @@ class DiscordNotifier:
                         arbitrage_data,
                         buy_label="#1 Recommended Buy",
                         include_age=True,
+                        museum_unlocked=museum_unlocked,
+                        has_bazaar=has_bazaar,
+                        market_items=market_items,
+                        owned_counts=owned_counts,
+                        travel_capacity=eff_travel_cap,
                     )
                 )
 
@@ -1018,7 +1071,8 @@ class DiscordNotifier:
                 (
                     f"Currently sitting abroad in **{dest}**. "
                     "Purchase items and initiate return flight immediately."
-                )
+                ),
+                f"**Wallet at Risk:** {_fmt_money(wallet)}",
             ]
             desc_lines.extend(
                 _build_abroad_buy_lines(
@@ -1027,7 +1081,12 @@ class DiscordNotifier:
                     yata_data,
                     arbitrage_data,
                     buy_label="Buy Now",
-                    include_age=False,
+                    include_age=True,
+                    museum_unlocked=museum_unlocked,
+                    has_bazaar=has_bazaar,
+                    market_items=market_items,
+                    owned_counts=owned_counts,
+                    travel_capacity=eff_travel_cap,
                 )
             )
 
@@ -1226,59 +1285,63 @@ class DiscordNotifier:
                 rw_mins = (t_left % 3600) // 60
                 countdown_hm = f"{rw_hours}h {rw_mins}m"
 
-                if "matched" not in notified_rw:
-                    ok = self.send_embed(
-                        alert_key=f"rw_{rw_key}_matched",
-                        title=f"Ranked War Matched vs. {rw_opponent} ({countdown_hm})",
-                        description=(
-                            f"Faction matched for Ranked War **#{rw_key}** against **{rw_opponent}**.\n"
-                            f"**Start Time:** {start_line}\n"
-                            f"**Countdown:** **{countdown_hm}**"
-                        ),
-                        color=COLOR_INFO,
-                        urgent=False,
-                        bypass_cooldown=True,
-                        channel="combat",
-                    )
-                    if ok:
-                        _mark_rw("matched")
-                        sent.append("rw_matched")
-
-                if 0 < t_left <= 86400 and "24h" not in notified_rw:
-                    ok = self.send_embed(
-                        alert_key=f"rw_{rw_key}_24h",
-                        title=f"Ranked War in {countdown_hm} (<= 24h) vs. {rw_opponent}",
-                        description=(
-                            f"Ranked War **#{rw_key}** against **{rw_opponent}** starts in **{countdown_hm}**.\n"
-                            f"**Start Time:** {start_line}\n"
-                            "Plan Gym Energy, Xanax stack, and hospital/flight timing ahead of war start."
-                        ),
-                        color=COLOR_WARNING,
-                        urgent=False,
-                        bypass_cooldown=True,
-                        channel="combat",
-                    )
-                    if ok:
-                        _mark_rw("24h")
-                        sent.append("rw_24h")
-
-                if 0 < t_left <= 3600 and "1h" not in notified_rw:
-                    ok = self.send_embed(
-                        alert_key=f"rw_{rw_key}_1h",
-                        title=f"URGENT: Ranked War in {countdown_hm} (<= 1h) vs. {rw_opponent}!",
-                        description=(
-                            f"Ranked War **#{rw_key}** against **{rw_opponent}** starts in **{countdown_hm}**!\n"
-                            f"**Start Time:** {start_line}\n"
-                            "Do NOT board any flight conflicting with war start — stay in Torn & combat-ready!"
-                        ),
-                        color=COLOR_URGENT,
-                        urgent=True,
-                        bypass_cooldown=True,
-                        channel="combat",
-                    )
-                    if ok:
-                        _mark_rw("1h")
-                        sent.append("rw_1h")
+                if 0 < t_left <= 3600:
+                    if "1h" not in notified_rw:
+                        ok = self.send_embed(
+                            alert_key=f"rw_{rw_key}_1h",
+                            title=f"URGENT: Ranked War in {countdown_hm} (<= 1h) vs. {rw_opponent}!",
+                            description=(
+                                f"Ranked War **#{rw_key}** against **{rw_opponent}** starts in **{countdown_hm}**!\n"
+                                f"**Start Time:** {start_line}\n"
+                                "Do NOT board any flight conflicting with war start — stay in Torn & combat-ready!"
+                            ),
+                            color=COLOR_URGENT,
+                            urgent=True,
+                            bypass_cooldown=True,
+                            channel="combat",
+                        )
+                        if ok:
+                            _mark_rw("matched")
+                            _mark_rw("24h")
+                            _mark_rw("1h")
+                            sent.append("rw_1h")
+                elif 0 < t_left <= 86400:
+                    if "24h" not in notified_rw:
+                        ok = self.send_embed(
+                            alert_key=f"rw_{rw_key}_24h",
+                            title=f"Ranked War in {countdown_hm} (<= 24h) vs. {rw_opponent}",
+                            description=(
+                                f"Ranked War **#{rw_key}** against **{rw_opponent}** starts in **{countdown_hm}**.\n"
+                                f"**Start Time:** {start_line}\n"
+                                "Plan Gym Energy, Xanax stack, and hospital/flight timing ahead of war start."
+                            ),
+                            color=COLOR_WARNING,
+                            urgent=False,
+                            bypass_cooldown=True,
+                            channel="combat",
+                        )
+                        if ok:
+                            _mark_rw("matched")
+                            _mark_rw("24h")
+                            sent.append("rw_24h")
+                elif t_left > 0:
+                    if "matched" not in notified_rw:
+                        ok = self.send_embed(
+                            alert_key=f"rw_{rw_key}_matched",
+                            title=f"Ranked War Matched vs. {rw_opponent} ({countdown_hm})",
+                            description=(
+                                f"Faction matched for Ranked War **#{rw_key}** against **{rw_opponent}**.\n"
+                                f"**Start Time:** {start_line}\n"
+                                f"**Countdown:** **{countdown_hm}**"
+                            ),
+                            color=COLOR_INFO,
+                            urgent=False,
+                            bypass_cooldown=True,
+                            channel="combat",
+                        )
+                        if ok:
+                            _mark_rw("matched")
+                            sent.append("rw_matched")
 
         in_torn_okay = (
             travel.get("destination") == "Torn"
@@ -1508,13 +1571,13 @@ class DiscordNotifier:
             if self.send_bazaar_reprice_alert(bazaar_report):
                 sent.append("bazaar_reprice")
 
-        # 10. STANDARD: Daily Display Case Collector Check (gated on Display Case ownership & toggle)
-        if display_alerts_enabled and display_report is not None and display_report.get("missing_count", 0) > 0:
+        # 10. STANDARD: Daily Display Case Collector Check (gated on Display Case ownership, toggle, & in Torn)
+        if is_in_torn and display_alerts_enabled and display_report is not None and display_report.get("missing_count", 0) > 0:
             if self.send_display_case_alert(display_report):
                 sent.append("display_case_collector")
 
-        # 11. STANDARD: Daily Inventory Liquidation Advisor (gated on Bazaar ownership)
-        if has_bazaar and liquidation_report is not None and liquidation_report.get("candidate_count", 0) > 0:
+        # 11. STANDARD: Daily Inventory Liquidation Advisor (gated on Bazaar ownership & in Torn)
+        if is_in_torn and has_bazaar and liquidation_report is not None and liquidation_report.get("candidate_count", 0) > 0:
             if self.send_liquidation_alert(liquidation_report):
                 sent.append("liquidation_advisor")
 

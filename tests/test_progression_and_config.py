@@ -252,6 +252,35 @@ class TestProgressionAndConfig(unittest.TestCase):
         self.assertIn("Direct Resale Mode — Museum Locked", desc)
         self.assertIn("-5% Item Market fee", desc)
         self.assertIn("Direct Resale Est.:", desc)
+        self.assertNotIn("You own:", desc)
+
+        # 6) Direct Resale Mode also omits You own on outbound/abroad landing alerts (even fallback when rec=None)
+        sess.post.reset_mock()
+        prof_outbound_locked = _base_profile(museum_unlocked=False, has_bazaar=False, is_in_torn=False)
+        prof_outbound_locked["travel"] = {
+            "destination": "Canada",
+            "is_in_torn": False,
+            "is_flying": True,
+            "is_abroad": False,
+            "is_landing_soon": True,
+            "time_left": 45,
+        }
+        prof_outbound_locked["travel_capacity"] = 13
+        prof_outbound_locked["money"]["wallet"] = 450_000
+        sent_out = dn.evaluate_and_notify(
+            prof_outbound_locked,
+            {"sets": {}, "blood_bags": {}},
+            yata_data,
+            abroad_buy_recommendation=None,
+            market_items=market_items,
+            owned_counts=owned,
+        )
+        self.assertIn("flight_landing", sent_out)
+        desc_out = sess.post.call_args.kwargs["json"]["embeds"][0]["description"]
+        self.assertIn("**Wallet at Risk:** $450,000", desc_out)
+        self.assertIn("Carry: $390", desc_out)
+        self.assertIn("Direct Resale Est.:", desc_out)
+        self.assertNotIn("You own:", desc_out)
 
     def test_travel_method_wlt_and_business_tables(self) -> None:
         yata_data = _sample_yata_for_modes()
@@ -365,6 +394,84 @@ class TestProgressionAndConfig(unittest.TestCase):
             self.assertIsNone(res[7])  # display_report
             self.assertIsNone(res[8])  # liquidation_report
             self.assertIsNone(res[9])  # ready_museum_sets
+
+            # Display Case & Liquidation are also suppressed in evaluate_and_notify when abroad
+            prof_abroad = _base_profile(museum_unlocked=True, has_bazaar=True, has_display_case=True, is_in_torn=False)
+            sent_abroad = dn.evaluate_and_notify(
+                prof_abroad,
+                {"sets": {}, "blood_bags": {}},
+                {"ok": False},
+                display_report={"ok": True, "missing_count": 1, "missing_items": [{"id": 1, "name": "Car", "category": "Car", "amount": 1}]},
+                liquidation_report={"ok": True, "candidate_count": 1, "batch_items": [{"name": "Car", "recommended_qty": 1, "sellable_qty": 1, "recommended_price": 100_000, "line_total": 100_000}], "total_unlockable_cash": 100_000},
+            )
+            self.assertNotIn("display_case_collector", sent_abroad)
+            self.assertNotIn("liquidation_advisor", sent_abroad)
+
+    def test_liquidation_decoupled_from_display_case_alerts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = local_state.LocalStateStore(Path(tmpdir) / "local_state.json")
+            dn = discord_notifier.DiscordNotifier(webhook_url="https://example.invalid/default", session=MagicMock())
+            prof_no_disp = _base_profile(museum_unlocked=True, has_bazaar=True, has_display_case=False)
+            prof_disp_muted = _base_profile(museum_unlocked=True, has_bazaar=True, has_display_case=True)
+            prof_disp_muted["items"] = {"display": [{"id": 10, "quantity": 1}]}
+
+            with patch("main.config.ENABLE_DISPLAY_CASE_ALERTS", False):
+                self.assertFalse(main.should_run_display_poll(store, prof_disp_muted, now_dt=datetime(2026, 12, 6, 8, 0)))
+                self.assertTrue(main.should_run_daily_liquidation_poll(store, prof_disp_muted, now_dt=datetime(2026, 12, 6, 8, 0)))
+
+            mock_tc = MagicMock()
+            mock_tc.fetch_account_profile.return_value = prof_no_disp
+            mock_tc.fetch_all_tracked_markets.return_value = {"items": {}, "points": {"lowest_price": 35_000}, "errors": {}}
+            mock_tc.fetch_stocks_portfolio.return_value = {"ok": True, "holdings": [], "total_value": 0, "ready_dividends": [], "ready_count": 0, "global_stocks": {}}
+            mock_tc.fetch_bank_rates.return_value = {"ok": False}
+            mock_tc.fetch_torn_items_catalog.return_value = {"ok": True, "catalog": {}}
+            mock_tc.fetch_museum_and_medical_inventory.return_value = {"ok": True, "counts_by_id": {}, "empty_blood_bags": 25}
+            mock_tc.fetch_inventory.return_value = {"ok": True, "items": [{"id": 87, "name": "Echo S4", "category": "Car", "amount": 2}], "empty_blood_bags": 25}
+            mock_tc.rate_limiter.requests_in_window.return_value = 3
+            mock_yata = MagicMock()
+            mock_yata.fetch_overseas_stock.return_value = _sample_yata_for_modes()
+
+            liq_ok = {"ok": True, "candidate_count": 1, "batch_items": [], "cars": [], "total_unlockable_cash": 50_000}
+            with (
+                patch("main.config.SNAPSHOT_PATH", Path(tmpdir) / "snapshot.json"),
+                patch("main.config.ENABLE_DISPLAY_CASE_ALERTS", False),
+                patch("main.display_collector.run_display_case_check") as m_disp,
+                patch("main.liquidation_advisor.run_liquidation_check", return_value=liq_ok) as m_liq,
+            ):
+                res = main.run_cycle(
+                    torn_client=mock_tc,
+                    yata_client=mock_yata,
+                    notifier=dn,
+                    state_store=store,
+                    cycle_num=1,
+                    run_markets=True,
+                    run_bazaar=False,
+                    run_display=True,
+                    run_weekly=False,
+                    send_alerts=False,
+                )
+            m_disp.assert_not_called()
+            mock_tc.fetch_user_display.assert_not_called()
+            mock_tc.fetch_inventory.assert_called_once()
+            m_liq.assert_called_once()
+            self.assertIsNone(res[7])  # display_report skipped
+            self.assertEqual(res[8], liq_ok)  # liquidation_report ran cleanly!
+
+    def test_fmt_curfew_suffix_uses_dynamic_sleep_hours(self) -> None:
+        with (
+            patch("discord_notifier.config.SLEEP_START_HOUR", 22),
+            patch("discord_notifier.config.SLEEP_END_HOUR", 5),
+        ):
+            s_miss = discord_notifier._fmt_curfew_suffix({"misses_curfew": True, "est_return_time": "12:05 AM"})
+            self.assertIn("Won't reach Torn by 10:00 PM", s_miss)
+            s_sleep = discord_notifier._fmt_curfew_suffix({"in_sleep_window": True, "est_return_time": "1:00 AM"})
+            self.assertIn("Sleep hours (10 PM–5 AM)", s_sleep)
+        with (
+            patch("discord_notifier.config.SLEEP_START_HOUR", 0),
+            patch("discord_notifier.config.SLEEP_END_HOUR", 0),
+        ):
+            s_off = discord_notifier._fmt_curfew_suffix({"misses_curfew": True, "est_return_time": "12:05 AM"})
+            self.assertEqual(s_off, " | Est. back ~12:05 AM")
 
     def test_auto_travel_method_detection_and_capacity_airstrip_guard(self) -> None:
         yata_data = _sample_yata_for_modes()

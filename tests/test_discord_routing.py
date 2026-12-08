@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -235,14 +236,28 @@ class MultiChannelRoutingAndBloodBagGuardTests(unittest.TestCase):
         )
         self.assertEqual(sess.post.call_args.args[0], channels["combat"])
 
-        # Status startup embed -> 'status' (live startup) vs 'default' (dry-run)
+        # Default startup embed -> 'default' (both live startup default and dry-run), with distinct titles & museum gating
         sess.post.reset_mock()
-        dn.send_startup_test()
-        self.assertEqual(sess.post.call_args.args[0], channels["status"])
+        dn.send_startup_test(
+            profile={**_sample_profile(), "unlocks": {"museum_unlocked": False}},
+            arbitrage_data={"point_price": 33_000, "sets": {"plushie_set": {}, "flower_set": {}}},
+        )
+        self.assertEqual(sess.post.call_args.args[0], "https://discord.invalid/default")
+        live_emb = sess.post.call_args.kwargs["json"]["embeds"][0]
+        self.assertEqual(live_emb["title"], "Wealth Commander Online — Live Worker Started")
+        self.assertNotIn("Museum Net Profit (10 pts)", [f["name"] for f in live_emb["fields"]])
 
         sess.post.reset_mock()
-        dn.send_startup_test(channel="default")
+        dn.send_startup_test(
+            profile={**_sample_profile(), "unlocks": {"museum_unlocked": True}},
+            arbitrage_data={"point_price": 33_000, "sets": {"plushie_set": {"net_profit": 1000}, "flower_set": {"net_profit": 2000}}},
+            channel="default",
+            is_dry_run=True,
+        )
         self.assertEqual(sess.post.call_args.args[0], "https://discord.invalid/default")
+        dry_emb = sess.post.call_args.kwargs["json"]["embeds"][0]
+        self.assertEqual(dry_emb["title"], "Wealth Commander Online — Dry-Run Verified")
+        self.assertIn("Museum Net Profit (10 pts)", [f["name"] for f in dry_emb["fields"]])
 
     def test_dry_run_routes_test_embed_to_default_webhook(self) -> None:
         prof = _sample_profile()
@@ -286,6 +301,7 @@ class MultiChannelRoutingAndBloodBagGuardTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(mock_dn.send_startup_test.call_args.kwargs.get("channel"), "default")
+        self.assertIs(mock_dn.send_startup_test.call_args.kwargs.get("is_dry_run"), True)
 
         # validate_config() succeeds with blank DISCORD_USER_ID when TORN_API_KEY and one webhook exist
         with (
@@ -295,6 +311,54 @@ class MultiChannelRoutingAndBloodBagGuardTests(unittest.TestCase):
             patch("config.DISCORD_WEBHOOK_URGENT", "https://discord.invalid/urgent"),
         ):
             self.assertEqual(config.validate_config(), [])
+
+    def test_live_worker_startup_routes_to_default_webhook(self) -> None:
+        prof = _sample_profile()
+        mock_dn = MagicMock()
+        mock_dn.send_startup_test.return_value = True
+
+        class _SingleCycleEvent(threading.Event):
+            def wait(self, timeout: float | None = None) -> bool:
+                self.set()
+                return True
+
+        with (
+            patch("main.config.validate_config", return_value=[]),
+            patch("main.signal.signal"),
+            patch("main.threading.Event", side_effect=_SingleCycleEvent),
+            patch("main.TornClient", return_value=MagicMock()),
+            patch("main.YataClient", return_value=MagicMock()),
+            patch("main.DiscordNotifier", return_value=mock_dn),
+            patch("main.LocalStateStore", return_value=MagicMock()),
+            patch("main.should_run_display_poll", return_value=False),
+            patch("main.should_run_daily_liquidation_poll", return_value=False),
+            patch("main.should_run_weekly_poll", return_value=False),
+            patch(
+                "main.run_cycle",
+                return_value=(
+                    prof,
+                    {"stocks_summary": {"ok": True}, "bank_rates": {"ok": True}},
+                    {"sets": {}, "blood_bags": {}, "point_price": 33_000},
+                    {"ok": True, "fresh_countries": {}},
+                    {"empty_blood_bags": 50},
+                    {"ok": True},
+                    {"ok": True},
+                    {"ok": True},
+                    {"ok": True},
+                    {"available": False},
+                    {"ok": False},
+                    [],
+                    1.0,
+                    1.0,
+                ),
+            ),
+        ):
+            rc = main.run_worker(no_discord=False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_dn.send_startup_test.call_count, 1)
+        self.assertEqual(mock_dn.send_startup_test.call_args.kwargs.get("channel"), "default")
+        self.assertFalse(bool(mock_dn.send_startup_test.call_args.kwargs.get("is_dry_run", False)))
 
 
 if __name__ == "__main__":
