@@ -136,10 +136,62 @@ Leave these unset (or at defaults) to auto-detect your travel method and account
    - **Conditions:** Uncheck **Start the task only if the computer is on AC power** (recommended on laptops).
    - **Settings:** Uncheck **Stop the task if it runs longer than 3 days**, and check **If the task fails, restart every: `1 minute`**.
 
-### Option B: Recommended — Cloud Hosting (No PC Required)
-For true 24/7 uptime (Ranked War milestones, 60-second landing alerts, and incoming attack pings while your PC is off), host the tracker on a lightweight Linux VPS or cloud platform — such as **Oracle Cloud Always Free**, **Hetzner**, **DigitalOcean**, **Railway**, **Fly.io**, or an always-on **Raspberry Pi** — running inside `systemd` or `tmux`.
+### Option B: 24/7 Cloud Hosting (Linux VPS / Oracle Cloud Always Free + `systemd`)
+For true 24/7 uptime without keeping a PC running (Ranked War milestones, 60-second landing alerts, and incoming attack pings), any lightweight Ubuntu/Debian VPS (512 MB–1 GB RAM) works well. **Oracle Cloud Always Free** (`VM.Standard.E2.1.Micro`, 1 GB RAM, Ubuntu 24.04) is a **$0/month** option *(tip: upgrading your Oracle account to PAYG with a `$1` budget alert prevents 7-day idle VM reclamation while remaining `$0/month` on Always Free shapes)*.
 
-- [Search Google: How to host a Python script 24/7 in the cloud](https://www.google.com/search?q=how+to+host+a+python+script+24%2F7+in+the+cloud)
+1. **Server Prep (Timezone, 1 GB Swap, Packages & Dry-Run):**
+   ```bash
+   # Set local timezone so 7:00 AM sweeps and sleep curfew match your clock (e.g. Europe/London, America/New_York)
+   sudo timedatectl set-timezone <Region/City>
+
+   # Add a 1 GB swap file for stability on 1 GB Micro VMs
+   sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+   echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+   # Install dependencies, clone, configure .env, and run dry-run check
+   sudo apt update && sudo apt install -y git python3 python3-venv python3-pip
+   git clone <YOUR_REPO_URL> ~/torn_tracker && cd ~/torn_tracker
+   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+   cp .env.example .env && nano .env && chmod 600 .env
+   .venv/bin/python main.py --dry-run
+   ```
+
+2. **`systemd` Service (`/etc/systemd/system/torn-tracker.service`):**
+   Run with `--worker` so `systemd` manages restarts cleanly without the local file-watcher supervisor *(replace `ubuntu` if your Linux user differs)*:
+   ```bash
+   sudo tee /etc/systemd/system/torn-tracker.service > /dev/null <<'EOF'
+   [Unit]
+   Description=Torn $2B Wealth Commander
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Type=simple
+   User=ubuntu
+   WorkingDirectory=/home/ubuntu/torn_tracker
+   Environment=PYTHONUNBUFFERED=1
+   ExecStart=/home/ubuntu/torn_tracker/.venv/bin/python -u /home/ubuntu/torn_tracker/main.py --worker
+   Restart=always
+   RestartSec=15
+
+   [Install]
+   WantedBy=multi-user.target
+   EOF
+   ```
+
+3. **Day-to-Day Commands:**
+   ```bash
+   # Enable on boot and start immediately
+   sudo systemctl daemon-reload && sudo systemctl enable --now torn-tracker
+
+   # View live logs
+   journalctl -u torn-tracker -f
+
+   # Pull repository updates and restart
+   cd ~/torn_tracker && git pull && sudo systemctl restart torn-tracker
+   ```
+
+- **Important:** **Stop your local PC instance as soon as the VPS service is running to avoid duplicate Discord alerts and doubled Torn API usage.**
 
 ---
 
