@@ -242,6 +242,7 @@ class DiscordNotifier:
         self._bank_milestones_sent: dict[int, set[str]] = {}
         self._rw_milestones_sent: dict[str, set[str]] = {}
         self._drug_ready_notified: bool = False
+        self._last_excess_blood_state: dict[str, Any] | None = None
 
     def resolve_webhook_url(self, channel: str = "status") -> str:
         """Resolve webhook URL for a logical channel with safe fallback."""
@@ -686,9 +687,14 @@ class DiscordNotifier:
                 "",
             ]
             shown = 0
+            shown_blood_ids: set[int] = set()
             for item in batch_items:
-                tag = "CAR" if item.get("is_car") else str(item.get("category") or "Item")
-                reserve_note = "" if item.get("in_display", True) else " *(kept 1 for Display)*"
+                is_blood = bool(item.get("is_blood_bag"))
+                tag = "BLOOD" if is_blood else ("CAR" if item.get("is_car") else str(item.get("category") or "Item"))
+                if is_blood:
+                    reserve_note = f" *(kept {int(item.get('reserve_kept') or 0)} reserve)*"
+                else:
+                    reserve_note = "" if item.get("in_display", True) else " *(kept 1 for Display)*"
                 lowest_mkt = item.get("lowest_market_price")
                 mkt_str = (
                     _fmt_money(lowest_mkt)
@@ -705,9 +711,29 @@ class DiscordNotifier:
                     break
                 lines.append(line)
                 shown += 1
+                if is_blood and item.get("item_id") is not None:
+                    shown_blood_ids.add(int(item["item_id"]))
 
             if shown < len(batch_items):
                 lines.append(f"... + **{len(batch_items) - shown}** more batch item(s) not shown.")
+
+            extra_blood = [
+                b
+                for b in (liquidation_report.get("blood_bags") or [])
+                if b.get("item_id") is not None and int(b["item_id"]) not in shown_blood_ids
+            ]
+            if extra_blood and len("\n".join(lines + ["", "**Excess Filled Blood Bags:**"])) <= 3450:
+                lines.append("")
+                lines.append("**Excess Filled Blood Bags:**")
+                for b in extra_blood:
+                    b_val = _fmt_money(b.get("total_value")) if int(b.get("unit_value") or 0) > 0 else "N/A"
+                    b_line = (
+                        f"- `{b['name']}` — Sell **x{int(b['sellable_qty']):,}** "
+                        f"*(kept {int(b.get('reserve_kept') or 0)} reserve)* | Est.: **{b_val}**"
+                    )
+                    if len("\n".join(lines + [b_line])) > 3450:
+                        break
+                    lines.append(b_line)
 
             lines.append("")
             lines.append(f"**Batch Total:** {_fmt_money(batch_total)}")
@@ -739,6 +765,7 @@ class DiscordNotifier:
             )
 
         cars = liquidation_report.get("cars") or []
+        blood_bags_legacy = liquidation_report.get("blood_bags") or []
         high_val = liquidation_report.get("high_value_items") or []
         total_cash = liquidation_report.get("total_unlockable_cash", 0)
 
@@ -757,6 +784,22 @@ class DiscordNotifier:
                     break
                 lines.append(line)
                 shown += 1
+
+        if blood_bags_legacy:
+            header = "**Excess Filled Blood Bags:**"
+            if len("\n".join(lines + ["", header])) <= 3450:
+                lines.append("")
+                lines.append(header)
+                for b in blood_bags_legacy:
+                    b_val = _fmt_money(b.get("total_value")) if int(b.get("unit_value") or 0) > 0 else "N/A"
+                    line = (
+                        f"- `{b['name']}` (x{int(b['sellable_qty']):,}): **{b_val}** "
+                        f"*(kept {int(b.get('reserve_kept') or 0)} reserve)*"
+                    )
+                    if len("\n".join(lines + [line])) > 3500:
+                        break
+                    lines.append(line)
+                    shown += 1
 
         if high_val:
             header = "**High-Value Unused Items to Sell:**"
@@ -870,6 +913,65 @@ class DiscordNotifier:
             channel="finance",
         )
 
+    def send_excess_blood_bags_alert(
+        self,
+        report: dict[str, Any],
+        trigger_reason: str = "",
+    ) -> bool:
+        """Send a deduplicated Finance embed for excess filled blood bags ready to sell."""
+        if not isinstance(report, dict) or not report.get("has_excess"):
+            return False
+        sellable = report.get("sellable_bags") or []
+        if not sellable:
+            return False
+
+        total_qty = int(report.get("total_sellable_qty") or 0)
+        total_val = int(report.get("total_estimated_value") or 0)
+        user_btype = str(report.get("user_blood_type") or "")
+        std_res = int(report.get("blood_bag_reserve") or 0)
+        irr_res = int(report.get("irradiated_reserve") or 0)
+
+        if user_btype:
+            mode_label = f"Blood Type: {user_btype}"
+            header = (
+                f"**Blood Type (`{user_btype}`):** Keeping **{std_res:,}** own-type and "
+                f"**{irr_res:,}** Irradiated; sell excess below:"
+            )
+        else:
+            mode_label = "Combined Reserve Fallback"
+            header = (
+                f"**Combined Standard Fallback:** Keeping **{std_res:,}** standard and "
+                f"**{irr_res:,}** Irradiated (`USER_BLOOD_TYPE` unset); sell excess below:"
+            )
+
+        lines: list[str] = [header, ""]
+        for row in sellable:
+            val_txt = _fmt_money(row.get("total_value")) if int(row.get("unit_value") or 0) > 0 else "N/A"
+            lines.append(
+                f"- `{row['name']}` — Sell **x{int(row['sellable_qty']):,}** "
+                f"*(kept {int(row.get('reserve_kept') or 0)} reserve | owned {int(row.get('owned_qty') or 0)})* "
+                f"| Est.: **{val_txt}**"
+            )
+
+        if trigger_reason:
+            lines.append("")
+            lines.append(f"*Trigger:* `{trigger_reason}`")
+
+        return self.send_embed(
+            alert_key="excess_blood_bags",
+            title=f"Excess Filled Blood Bags Ready to Sell ({total_qty:,} bag{'s' if total_qty != 1 else ''})",
+            description="\n".join(lines),
+            color=COLOR_PROFIT,
+            fields=[
+                {"name": "Sellable Bags", "value": f"{total_qty:,}", "inline": True},
+                {"name": "Est. Market Value", "value": _fmt_money(total_val) if total_val > 0 else "N/A", "inline": True},
+                {"name": "Reserve Mode", "value": mode_label, "inline": True},
+            ],
+            urgent=False,
+            bypass_cooldown=True,
+            channel="finance",
+        )
+
     def send_weekly_wealth_report(
         self,
         report: dict[str, Any],
@@ -938,6 +1040,7 @@ class DiscordNotifier:
         state_store: Any | None = None,
         market_items: dict[int, dict[str, Any]] | None = None,
         owned_counts: dict[int, int] | None = None,
+        excess_blood_report: dict[str, Any] | None = None,
     ) -> list[str]:
         """Evaluate all urgent and standard wealth/safety/OC/blood alerts and return keys sent."""
         sent: list[str] = []
@@ -1577,9 +1680,61 @@ class DiscordNotifier:
                 sent.append("display_case_collector")
 
         # 11. STANDARD: Daily Inventory Liquidation Advisor (gated on Bazaar ownership & in Torn)
+        covered_blood_in_liquidation = False
         if is_in_torn and has_bazaar and liquidation_report is not None and liquidation_report.get("candidate_count", 0) > 0:
             if self.send_liquidation_alert(liquidation_report):
                 sent.append("liquidation_advisor")
+                if liquidation_report.get("blood_bags"):
+                    covered_blood_in_liquidation = True
+                    cov_report = liquidation_report.get("excess_blood_bags") or excess_blood_report
+                    if isinstance(cov_report, dict):
+                        if state_store is not None and hasattr(state_store, "mark_excess_blood_bags_alerted"):
+                            state_store.mark_excess_blood_bags_alerted(cov_report)
+                        else:
+                            self._last_excess_blood_state = {
+                                "total_sellable_qty": int(cov_report.get("total_sellable_qty") or 0),
+                                "non_matching_item_ids": sorted(
+                                    int(x) for x in (cov_report.get("non_matching_item_ids") or [])
+                                ),
+                            }
+
+        # 11b. STANDARD: Excess Filled Blood Bags Ready to Sell (deduped via local_state, only in Torn, Finance channel)
+        if is_in_torn and not covered_blood_in_liquidation and excess_blood_report is not None:
+            should_send_blood = False
+            blood_reason = ""
+            if state_store is not None and hasattr(state_store, "should_alert_excess_blood_bags"):
+                should_send_blood, blood_reason = state_store.should_alert_excess_blood_bags(excess_blood_report)
+            else:
+                if not excess_blood_report.get("has_excess") or int(excess_blood_report.get("total_sellable_qty") or 0) <= 0:
+                    self._last_excess_blood_state = None
+                else:
+                    curr_total = int(excess_blood_report.get("total_sellable_qty") or 0)
+                    curr_nm = {int(x) for x in (excess_blood_report.get("non_matching_item_ids") or [])}
+                    if self._last_excess_blood_state is None:
+                        should_send_blood, blood_reason = True, "initial_excess"
+                    else:
+                        prev_nm = {int(x) for x in (self._last_excess_blood_state.get("non_matching_item_ids") or [])}
+                        prev_total = int(self._last_excess_blood_state.get("total_sellable_qty") or 0)
+                        if curr_nm - prev_nm:
+                            should_send_blood, blood_reason = True, "new_non_matching_type"
+                        elif (curr_total - prev_total) >= config.EXCESS_BLOOD_BAG_DELTA_THRESHOLD:
+                            should_send_blood, blood_reason = True, f"delta_+{curr_total - prev_total}"
+                        elif curr_total < prev_total or len(curr_nm) < len(prev_nm):
+                            self._last_excess_blood_state = {
+                                "total_sellable_qty": curr_total,
+                                "non_matching_item_ids": sorted(curr_nm),
+                            }
+            if should_send_blood and self.send_excess_blood_bags_alert(excess_blood_report, trigger_reason=blood_reason):
+                sent.append("excess_blood_bags")
+                if state_store is not None and hasattr(state_store, "mark_excess_blood_bags_alerted"):
+                    state_store.mark_excess_blood_bags_alerted(excess_blood_report)
+                else:
+                    self._last_excess_blood_state = {
+                        "total_sellable_qty": int(excess_blood_report.get("total_sellable_qty") or 0),
+                        "non_matching_item_ids": sorted(
+                            int(x) for x in (excess_blood_report.get("non_matching_item_ids") or [])
+                        ),
+                    }
 
         # 12. STANDARD: Complete Museum Sets Ready to Convert (12h cooldown, only in Torn & when Museum unlocked)
         if is_in_torn and museum_unlocked and ready_museum_sets is not None and ready_museum_sets.get("has_ready_sets"):

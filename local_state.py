@@ -32,6 +32,7 @@ class LocalStateStore:
             "weekly_wealth_history": [],
             "last_seen_incoming_attack_id": None,
             "notified_ranked_wars": {},
+            "excess_blood_bags_alert_state": None,
         }
 
     def load(self) -> dict[str, Any]:
@@ -404,3 +405,68 @@ class LocalStateStore:
         state["notified_ranked_wars"] = rw_map
         self.save(state)
         return existing
+
+    def get_excess_blood_bags_alert_state(self) -> dict[str, Any] | None:
+        """Return persisted stateful deduplication record for excess filled blood bag alerts."""
+        val = self.load().get("excess_blood_bags_alert_state")
+        return dict(val) if isinstance(val, dict) else None
+
+    def mark_excess_blood_bags_alerted(self, report: dict[str, Any]) -> dict[str, Any]:
+        """Persist the latest notified excess filled blood bag snapshot to prevent cycle spam."""
+        record = {
+            "total_sellable_qty": int(report.get("total_sellable_qty") or 0),
+            "non_matching_item_ids": sorted(
+                int(x) for x in (report.get("non_matching_item_ids") or [])
+            ),
+            "sellable_by_id": {
+                str(k): int(v) for k, v in (report.get("sellable_by_id") or {}).items()
+            },
+            "alerted_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        state = self.load()
+        state["excess_blood_bags_alert_state"] = record
+        self.save(state)
+        return record
+
+    def clear_excess_blood_bags_alert_state(self) -> None:
+        """Reset excess filled blood bag alert state once stock returns within reserve limits."""
+        state = self.load()
+        if state.get("excess_blood_bags_alert_state") is not None:
+            state["excess_blood_bags_alert_state"] = None
+            self.save(state)
+
+    def should_alert_excess_blood_bags(
+        self,
+        report: dict[str, Any] | None,
+        delta_threshold: int = config.EXCESS_BLOOD_BAG_DELTA_THRESHOLD,
+    ) -> tuple[bool, str]:
+        """Decide whether excess filled blood bags should trigger a Discord alert right now."""
+        if not isinstance(report, dict) or not report.get("has_excess"):
+            self.clear_excess_blood_bags_alert_state()
+            return False, "no_excess"
+
+        curr_total = int(report.get("total_sellable_qty") or 0)
+        if curr_total <= 0:
+            self.clear_excess_blood_bags_alert_state()
+            return False, "no_excess"
+
+        curr_non_matching = {int(x) for x in (report.get("non_matching_item_ids") or [])}
+        prev = self.get_excess_blood_bags_alert_state()
+        if not prev:
+            return True, "initial_excess"
+
+        prev_non_matching = {int(x) for x in (prev.get("non_matching_item_ids") or [])}
+        new_types = curr_non_matching - prev_non_matching
+        if new_types:
+            return True, "new_non_matching_type"
+
+        prev_total = int(prev.get("total_sellable_qty") or 0)
+        delta = curr_total - prev_total
+        if delta >= max(1, int(delta_threshold)):
+            return True, f"delta_+{delta}"
+
+        if curr_total < prev_total or len(curr_non_matching) < len(prev_non_matching):
+            self.mark_excess_blood_bags_alerted(report)
+            return False, "reduced"
+
+        return False, "deduped"

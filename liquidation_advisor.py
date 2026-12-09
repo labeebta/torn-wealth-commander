@@ -12,6 +12,206 @@ MODE_BANNER_SOLO = "High-Value Solo Listing (> $2M — List 1 at a time & stay m
 MODE_BANNER_STANDARD = "Daily Safe Bazaar Batch (< $2M Cap)"
 
 
+def _extract_unit_market_price(
+    item_id: int,
+    *,
+    live_market_prices: dict[int, int | None] | None = None,
+    market_items: dict[int, dict[str, Any]] | None = None,
+    items_catalog: dict[int, dict[str, Any]] | None = None,
+) -> int:
+    """Resolve best available market unit price for an item without extra API calls."""
+    if live_market_prices and live_market_prices.get(item_id):
+        val = int(live_market_prices[item_id] or 0)
+        if val > 0:
+            return val
+    if market_items and isinstance(market_items.get(item_id), dict):
+        val = int((market_items[item_id] or {}).get("lowest_price") or 0)
+        if val > 0:
+            return val
+    if items_catalog and isinstance(items_catalog.get(item_id), dict):
+        val = int((items_catalog[item_id] or {}).get("market_value") or 0)
+        if val > 0:
+            return val
+    return 0
+
+
+def analyze_excess_blood_bags(
+    owned_counts: dict[int, int] | None = None,
+    inventory_items: list[dict[str, Any]] | None = None,
+    *,
+    items_catalog: dict[int, dict[str, Any]] | None = None,
+    live_market_prices: dict[int, int | None] | None = None,
+    market_items: dict[int, dict[str, Any]] | None = None,
+    user_blood_type: str | None = None,
+    blood_bag_reserve: int | None = None,
+    irradiated_reserve: int | None = None,
+) -> dict[str, Any]:
+    """Compute sellable filled blood bags while preserving own/combined and Irradiated reserves."""
+    eff_type = config.normalize_blood_type(
+        config.USER_BLOOD_TYPE if user_blood_type is None else user_blood_type
+    )
+    std_reserve = max(
+        0,
+        int(config.BLOOD_BAG_RESERVE if blood_bag_reserve is None else blood_bag_reserve),
+    )
+    irr_reserve = max(
+        0,
+        int(
+            config.IRRADIATED_BLOOD_RESERVE
+            if irradiated_reserve is None
+            else irradiated_reserve
+        ),
+    )
+
+    if owned_counts is None and inventory_items is None:
+        return {
+            "ok": False,
+            "user_blood_type": eff_type,
+            "mode": "blood_type" if eff_type else "combined_fallback",
+            "blood_bag_reserve": std_reserve,
+            "irradiated_reserve": irr_reserve,
+            "sellable_bags": [],
+            "total_sellable_qty": 0,
+            "total_estimated_value": 0,
+            "has_excess": False,
+            "non_matching_item_ids": [],
+            "sellable_by_id": {},
+        }
+
+    tracked_ids: set[int] = set(config.STANDARD_BLOOD_BAG_TYPES.keys()) | {
+        config.IRRADIATED_BLOOD_BAG_ID
+    }
+    bag_qty_by_id: dict[int, int] = {}
+
+    if inventory_items is not None:
+        for entry in inventory_items:
+            if not isinstance(entry, dict) or entry.get("id") is None:
+                continue
+            if entry.get("equipped") or entry.get("faction_owned"):
+                continue
+            iid = int(entry["id"])
+            if iid not in tracked_ids:
+                continue
+            amt = int(entry.get("amount") or 0)
+            if amt > 0:
+                bag_qty_by_id[iid] = bag_qty_by_id.get(iid, 0) + amt
+    elif owned_counts is not None:
+        for iid in tracked_ids:
+            amt = int(owned_counts.get(iid) or 0)
+            if amt > 0:
+                bag_qty_by_id[iid] = amt
+
+    # Exclude Empty Blood Bag (731) explicitly under all circumstances
+    bag_qty_by_id.pop(config.EMPTY_BLOOD_BAG_ID, None)
+
+    sellable_bags: list[dict[str, Any]] = []
+    reserves_by_id: dict[int, int] = {}
+
+    if eff_type:
+        for iid, btype in config.STANDARD_BLOOD_BAG_TYPES.items():
+            qty = bag_qty_by_id.get(iid, 0)
+            if qty <= 0:
+                continue
+            if btype == eff_type:
+                reserves_by_id[iid] = min(qty, std_reserve)
+            else:
+                reserves_by_id[iid] = 0
+    else:
+        # Fallback when USER_BLOOD_TYPE is blank: keep BLOOD_BAG_RESERVE across combined standard bags
+        # starting with the largest stack(s) so primary stock stays intact.
+        remaining_std_reserve = std_reserve
+        std_stacks = sorted(
+            (
+                (iid, bag_qty_by_id.get(iid, 0))
+                for iid in config.STANDARD_BLOOD_BAG_TYPES
+                if bag_qty_by_id.get(iid, 0) > 0
+            ),
+            key=lambda pair: (-pair[1], pair[0]),
+        )
+        for iid, qty in std_stacks:
+            kept = min(qty, remaining_std_reserve)
+            reserves_by_id[iid] = kept
+            remaining_std_reserve -= kept
+
+    irr_id = config.IRRADIATED_BLOOD_BAG_ID
+    irr_qty = bag_qty_by_id.get(irr_id, 0)
+    if irr_qty > 0:
+        reserves_by_id[irr_id] = min(irr_qty, irr_reserve)
+
+    for iid in sorted(bag_qty_by_id.keys()):
+        qty = bag_qty_by_id[iid]
+        reserve_kept = reserves_by_id.get(iid, 0)
+        sell_qty = max(0, qty - reserve_kept)
+        if sell_qty <= 0:
+            continue
+
+        is_irradiated = iid == irr_id
+        btype = "Irradiated" if is_irradiated else config.STANDARD_BLOOD_BAG_TYPES[iid]
+        is_user_type = bool(eff_type and btype == eff_type)
+        name = str(
+            (items_catalog.get(iid) or {}).get("name")
+            if isinstance(items_catalog, dict) and items_catalog.get(iid)
+            else config.BLOOD_BAGS.get(iid, f"Blood Bag : {btype}")
+        )
+        unit_val = _extract_unit_market_price(
+            iid,
+            live_market_prices=live_market_prices,
+            market_items=market_items,
+            items_catalog=items_catalog,
+        )
+        total_val = sell_qty * unit_val
+        sellable_bags.append(
+            {
+                "item_id": iid,
+                "name": name,
+                "blood_type": btype,
+                "category": "Medical",
+                "is_car": False,
+                "is_blood_bag": True,
+                "is_user_blood_type": is_user_type,
+                "is_irradiated": is_irradiated,
+                "owned_qty": qty,
+                "in_display": True,
+                "reserve_kept": reserve_kept,
+                "sellable_qty": sell_qty,
+                "unit_value": unit_val,
+                "total_value": total_val,
+            }
+        )
+
+    sellable_bags.sort(
+        key=lambda r: (
+            1 if (r["is_user_blood_type"] or r["is_irradiated"]) else 0,
+            -int(r["total_value"]),
+            -int(r["sellable_qty"]),
+            int(r["item_id"]),
+        )
+    )
+
+    total_sellable_qty = sum(int(r["sellable_qty"]) for r in sellable_bags)
+    total_estimated_value = sum(int(r["total_value"]) for r in sellable_bags)
+    non_matching_ids = sorted(
+        int(r["item_id"])
+        for r in sellable_bags
+        if (eff_type and not r["is_user_blood_type"] and not r["is_irradiated"])
+    )
+    sellable_by_id = {int(r["item_id"]): int(r["sellable_qty"]) for r in sellable_bags}
+
+    return {
+        "ok": True,
+        "user_blood_type": eff_type,
+        "mode": "blood_type" if eff_type else "combined_fallback",
+        "blood_bag_reserve": std_reserve,
+        "irradiated_reserve": irr_reserve,
+        "sellable_bags": sellable_bags,
+        "total_sellable_qty": total_sellable_qty,
+        "total_estimated_value": total_estimated_value,
+        "has_excess": total_sellable_qty > 0,
+        "non_matching_item_ids": non_matching_ids,
+        "sellable_by_id": sellable_by_id,
+    }
+
+
 def analyze_liquidation(
     inventory_items: list[dict[str, Any]],
     display_items: list[dict[str, Any]],
@@ -19,8 +219,13 @@ def analyze_liquidation(
     min_stack_value: int = config.LIQUIDATION_MIN_STACK_VALUE,
     protected_categories: frozenset[str] = config.LIQUIDATION_PROTECTED_CATEGORIES,
     protected_names: frozenset[str] = config.LIQUIDATION_PROTECTED_ITEM_NAMES,
+    *,
+    market_items: dict[int, dict[str, Any]] | None = None,
+    user_blood_type: str | None = None,
+    blood_bag_reserve: int | None = None,
+    irradiated_reserve: int | None = None,
 ) -> dict[str, Any]:
-    """Identify sellable Cars and high-value unused items, protecting utilities and 1 Display copy."""
+    """Identify sellable Cars, excess filled Blood Bags, and high-value unused items."""
     display_ids: set[int] = {
         int(entry["id"])
         for entry in display_items
@@ -102,18 +307,32 @@ def analyze_liquidation(
     cars.sort(key=lambda x: (-x["total_value"], x["name"]))
     high_value_items.sort(key=lambda x: (-x["total_value"], x["name"]))
 
-    candidates = cars + high_value_items
+    excess_blood = analyze_excess_blood_bags(
+        inventory_items=inventory_items,
+        items_catalog=items_catalog,
+        market_items=market_items,
+        user_blood_type=user_blood_type,
+        blood_bag_reserve=blood_bag_reserve,
+        irradiated_reserve=irradiated_reserve,
+    )
+    blood_bags = list(excess_blood.get("sellable_bags") or [])
+
+    candidates = cars + blood_bags + high_value_items
     cars_value = sum(c["total_value"] for c in cars)
+    blood_bags_value = sum(b["total_value"] for b in blood_bags)
     high_value_total = sum(h["total_value"] for h in high_value_items)
 
     return {
         "cars": cars,
+        "blood_bags": blood_bags,
         "high_value_items": high_value_items,
         "candidates": candidates,
         "candidate_count": len(candidates),
         "cars_value": cars_value,
+        "blood_bags_value": blood_bags_value,
         "high_value_total": high_value_total,
-        "total_unlockable_cash": cars_value + high_value_total,
+        "total_unlockable_cash": cars_value + blood_bags_value + high_value_total,
+        "excess_blood_bags": excess_blood,
     }
 
 
@@ -187,7 +406,9 @@ def build_mug_safe_batch(
             "name": cand["name"],
             "category": cand["category"],
             "is_car": bool(cand.get("is_car")),
+            "is_blood_bag": bool(cand.get("is_blood_bag")),
             "in_display": bool(cand.get("in_display")),
+            "reserve_kept": cand.get("reserve_kept"),
             "owned_qty": int(cand["owned_qty"]),
             "sellable_qty": int(cand["sellable_qty"]),
             "recommended_qty": list_qty,
@@ -270,6 +491,7 @@ def run_liquidation_check(
     torn_client: TornClient,
     inventory_items: list[dict[str, Any]],
     display_items: list[dict[str, Any]],
+    prefetched_market_items: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Fetch 24h-cached /v2/torn/items catalog, select daily mug-safe batch, and price at live -2%."""
     checked_at = int(time.time())
@@ -280,12 +502,15 @@ def run_liquidation_check(
             "checked_at": checked_at,
             "catalog_count": 0,
             "cars": [],
+            "blood_bags": [],
             "high_value_items": [],
             "candidates": [],
             "candidate_count": 0,
             "cars_value": 0,
+            "blood_bags_value": 0,
             "high_value_total": 0,
             "total_unlockable_cash": 0,
+            "excess_blood_bags": None,
             "batch_mode": "empty",
             "mode_banner": MODE_BANNER_STANDARD,
             "batch_max_value": config.LIQUIDATION_BATCH_MAX_VALUE,
@@ -298,10 +523,23 @@ def run_liquidation_check(
             "error": catalog_res.get("error") or "Catalog fetch failed",
         }
 
-    analysis = analyze_liquidation(inventory_items, display_items, catalog_res["catalog"])
+    analysis = analyze_liquidation(
+        inventory_items,
+        display_items,
+        catalog_res["catalog"],
+        market_items=prefetched_market_items,
+    )
     candidates = analysis["candidates"]
     max_val = config.LIQUIDATION_BATCH_MAX_VALUE
     live_prices: dict[int, int | None] = {}
+    if isinstance(prefetched_market_items, dict):
+        for c in candidates:
+            cid = int(c["item_id"])
+            entry = prefetched_market_items.get(cid)
+            if isinstance(entry, dict) and entry.get("lowest_price"):
+                low_p = int(entry["lowest_price"] or 0)
+                if low_p > 0:
+                    live_prices[cid] = low_p
     market_lookups = 0
     solo_confirmed = False
 

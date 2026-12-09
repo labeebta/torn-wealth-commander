@@ -60,6 +60,9 @@ Leave these unset (or at defaults) to auto-detect your travel method and account
 | `BAZAAR_MODE` | `auto` | `auto` reads Torn API v2 `bazaar.exists`. When `false`, skips hourly Bazaar reprice scans & daily Bazaar liquidation alerts and deducts the 5% Item Market fee in Direct Resale travel math. |
 | `DISPLAY_CASE_MODE` | `auto` | `auto` detects Display Case items via Torn API v2 (`display.items`); set `DISPLAY_CASE_MODE=true` if you own an **empty** Display Case (Torn API v2 does not expose an explicit empty-case ownership flag), or `false` if you don't own one. |
 | `ENABLE_DISPLAY_CASE_ALERTS` | `true` | Set to `false` to mute 7:00 AM Display Case collection scans and Discord alerts even if you own a Display Case. |
+| `USER_BLOOD_TYPE` | *(blank)* | Optional blood type (`A+`, `A-`, `B+`, `B-`, `AB+`, `AB-`, `O+`, `O-`). Torn's API does not expose blood type; when set, keeps `BLOOD_BAG_RESERVE` of your own type and sells all other standard types. When blank, keeps `BLOOD_BAG_RESERVE` across combined standard bags. |
+| `BLOOD_BAG_RESERVE` | `100` | Filled blood bag reserve to keep (`USER_BLOOD_TYPE` if set, or combined standard `732`–`739` bags if blank). |
+| `IRRADIATED_BLOOD_RESERVE` | `5` | Reserve to keep for `Blood Bag : Irradiated` (`1012`); excess is flagged for sale. |
 
 ---
 
@@ -223,14 +226,14 @@ For true 24/7 uptime without keeping a PC running (Ranked War milestones, 60-sec
 | :--- | :--- | :--- | :--- |
 | `urgent` | `DISCORD_WEBHOOK_URGENT` | `DISCORD_WEBHOOK_URL` | Wallet Mug Guard, Hospital Exit (`15m`/`3m`/`30s`), Chain `< 90s`, 60s Pre-Landing & Landed Abroad, OC Imminent / No-Fly, 1h Bank Heads-Up, Bank Matured |
 | `travel` | `DISCORD_WEBHOOK_TRAVEL` | `DISCORD_WEBHOOK_URL` | Smart Flight picks & RW timer banner, Museum Arbitrage, Museum Sets Ready |
-| `finance` | `DISCORD_WEBHOOK_FINANCE` | `DISCORD_WEBHOOK_URL` | 24h Bank Heads-Up + ROI Advisor, Weekly Wealth & `$2B` ETA, Stock Dividend Ready, Hourly Bazaar Reprice, 7 AM Display Case & Liquidation Batch |
+| `finance` | `DISCORD_WEBHOOK_FINANCE` | `DISCORD_WEBHOOK_URL` | 24h Bank Heads-Up + ROI Advisor, Weekly Wealth & `$2B` ETA, Stock Dividend Ready, Hourly Bazaar Reprice, Excess Filled Blood Bags, 7 AM Display Case & Liquidation Batch |
 | `combat` | `DISCORD_WEBHOOK_COMBAT` | `DISCORD_WEBHOOK_URGENT` -> `DISCORD_WEBHOOK_URL` | Incoming Attack Intel, Ranked War Milestones (`matched`, `24h`, `1h`, `started`) |
 | `status` | `DISCORD_WEBHOOK_STATUS` | `DISCORD_WEBHOOK_URL` | Energy/Nerve full bars, Drug/Education finished, Blood Draw Ready, Low Empty Blood Bags (in Torn) |
 | `default` / `general` | `DISCORD_WEBHOOK_URL` | Any configured webhook if blank | Live Worker Startup & `--dry-run` Test Embeds, plus global fallback for any unconfigured channel |
 
 ### API Rate Limit & Testing
 - **API Budget:** Polls Torn every `120s` for account/OC/chain state (`30s` during fast-poll hospital/landing windows) and every `600s` for market/YATA/faction war scans, averaging ~**`5.70 req/min`** under the hard **`20 req/min`** rate-limiter cap (`0` extra Torn API calls for Ranked War milestones, Cash-to-Carry, or auto-detected unlocks and travel method).
-- **Offline Unit Tests (97 tests):**
+- **Offline Unit Tests (102 tests):**
   - **Windows:**
     ```powershell
     .\.venv\Scripts\python.exe -m unittest discover -s tests -v

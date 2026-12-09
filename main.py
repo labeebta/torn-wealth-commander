@@ -318,6 +318,7 @@ def render_dashboard(
     ready_museum_sets: dict[str, Any] | None = None,
     stocks_summary: dict[str, Any] | None = None,
     roi_report: dict[str, Any] | None = None,
+    excess_blood_report: dict[str, Any] | None = None,
 ) -> None:
     """Render a clean terminal status dashboard."""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -408,6 +409,13 @@ def render_dashboard(
     ready_div_cnt = int((effective_stocks or {}).get("ready_count") or 0)
     div_suffix = f" [{ready_div_cnt} Dividend Ready!]" if ready_div_cnt > 0 else ""
 
+    if excess_blood_report and excess_blood_report.get("has_excess"):
+        ex_qty = int(excess_blood_report.get("total_sellable_qty") or 0)
+        ex_val = int(excess_blood_report.get("total_estimated_value") or 0)
+        ex_val_part = f" (~{_fmt_money(ex_val)})" if ex_val > 0 else ""
+        excess_blood_suffix = f" | Excess Filled: {ex_qty:,}{ex_val_part}"
+    else:
+        excess_blood_suffix = ""
     lines = [
         "=" * 78,
         f" TORN $2B WEALTH COMMANDER | Cycle #{cycle_num} ({cycle_mode}) | {now_str}",
@@ -422,7 +430,7 @@ def render_dashboard(
         f" OC      : {oc_line}",
         f" Bars    : Energy {energy.get('current', '?')}/{energy.get('maximum', '?')} | Nerve {nerve.get('current', '?')}/{nerve.get('maximum', '?')} | Life {life_curr}/{life_max} ({life_pct:.0f}%)",
         f" Cooldown: Med {_fmt_duration(med_cd)} / {_fmt_duration(max_med)} | Drug {_fmt_duration(cooldowns.get('drug'))} | Booster {_fmt_duration(cooldowns.get('booster'))} | Edu: {edu_str}",
-        f" BloodBag: Empty Bags (731): {bag_str}",
+        f" BloodBag: Empty Bags (731): {bag_str}{excess_blood_suffix}",
         "-" * 78,
         f" Phase 1 : City Bank {_fmt_money(bank_amt)} / {_fmt_money(config.CITY_BANK_GOAL)} | Maturity: {bank_eta}",
         f"           {_progress_bar(bank_amt, config.CITY_BANK_GOAL)}",
@@ -752,6 +760,13 @@ def run_cycle(
             if museum_unlocked
             else None
         )
+        excess_blood_report = liquidation_advisor.analyze_excess_blood_bags(
+            owned_counts=owned_counts,
+            items_catalog=catalog_map,
+            market_items=market_data.get("items") if isinstance(market_data, dict) else None,
+        )
+        if isinstance(market_data, dict):
+            market_data["excess_blood_bags"] = excess_blood_report
 
         did_market_scan = True
         market_poll_mono = time.monotonic()
@@ -778,6 +793,11 @@ def run_cycle(
         yata_data = cached_yata_data
         flight_recommendation = cached_flight_rec
         ready_museum_sets = cached_ready_sets
+        excess_blood_report = (
+            cached_market_data.get("excess_blood_bags")
+            if isinstance(cached_market_data, dict)
+            else None
+        )
         market_poll_mono = last_market_poll_mono if last_market_poll_mono is not None else time.monotonic()
         cycle_mode = "USER-ONLY"
 
@@ -857,7 +877,10 @@ def run_cycle(
                 torn_client,
                 display_report.get("inventory_items") or [],
                 display_report.get("display_items") or [],
+                prefetched_market_items=market_data.get("items") if isinstance(market_data, dict) else None,
             )
+            if isinstance(liquidation_report, dict) and isinstance(liquidation_report.get("excess_blood_bags"), dict):
+                excess_blood_report = liquidation_report["excess_blood_bags"]
             if send_alerts:
                 state_store.mark_daily_display_ran()
         elif display_report.get("ok"):
@@ -878,7 +901,10 @@ def run_cycle(
                 torn_client,
                 inv_res.get("items") or [],
                 disp_items,
+                prefetched_market_items=market_data.get("items") if isinstance(market_data, dict) else None,
             )
+            if isinstance(liquidation_report, dict) and isinstance(liquidation_report.get("excess_blood_bags"), dict):
+                excess_blood_report = liquidation_report["excess_blood_bags"]
             if send_alerts:
                 state_store.mark_daily_display_ran()
         else:
@@ -963,6 +989,7 @@ def run_cycle(
             state_store=state_store,
             market_items=market_data.get("items") if isinstance(market_data, dict) else None,
             owned_counts=owned_counts,
+            excess_blood_report=excess_blood_report,
         )
         if send_alerts
         else []
@@ -1014,6 +1041,7 @@ def run_cycle(
         ready_museum_sets=ready_museum_sets,
         stocks_summary=stocks_summary,
         roi_report=roi_report,
+        excess_blood_report=excess_blood_report,
     )
     return (
         profile,
@@ -1247,8 +1275,13 @@ def run_dry_run(no_discord: bool = False) -> int:
         )
         if batch_items:
             for item in batch_items:
-                tag = "CAR" if item.get("is_car") else item.get("category", "Item")
-                disp_note = "in display" if item.get("in_display", True) else "kept 1 for display"
+                is_blood = bool(item.get("is_blood_bag"))
+                tag = "BLOOD" if is_blood else ("CAR" if item.get("is_car") else item.get("category", "Item"))
+                disp_note = (
+                    f"kept {int(item.get('reserve_kept') or 0)} reserve"
+                    if is_blood
+                    else ("in display" if item.get("in_display", True) else "kept 1 for display")
+                )
                 mkt_str = (
                     _fmt_money(item.get("lowest_market_price"))
                     if item.get("lowest_market_price")
@@ -1272,6 +1305,25 @@ def run_dry_run(no_discord: bool = False) -> int:
             )
     else:
         print(f"[DRY-RUN] Liquidation Advisor Error: {liquidation_report.get('error') if liquidation_report else 'Unknown'}")
+
+    ex_blood_dry = (_market_data or {}).get("excess_blood_bags") if isinstance(_market_data, dict) else None
+    if isinstance(ex_blood_dry, dict) and ex_blood_dry.get("ok"):
+        ex_mode = (
+            f"USER_BLOOD_TYPE={ex_blood_dry['user_blood_type']}"
+            if ex_blood_dry.get("user_blood_type")
+            else "Combined Reserve Fallback"
+        )
+        print(
+            f"[DRY-RUN] Excess Filled Blood Bags ({ex_mode}, keep={ex_blood_dry.get('blood_bag_reserve')}, "
+            f"irr_keep={ex_blood_dry.get('irradiated_reserve')}): "
+            f"{ex_blood_dry.get('total_sellable_qty', 0)} sellable (~{_fmt_money(ex_blood_dry.get('total_estimated_value'))})"
+        )
+        for brow in ex_blood_dry.get("sellable_bags") or []:
+            print(
+                f"   * {brow['name']:<24} Sell x{brow['sellable_qty']:<4} "
+                f"(kept {brow['reserve_kept']} reserve, owned {brow['owned_qty']}) | "
+                f"Est.: {_fmt_money(brow['total_value'])}"
+            )
 
     if not allow_bazaar:
         print("[DRY-RUN] Bazaar Price Recommendations: Skipped (No Bazaar detected / BAZAAR_MODE=false).")
