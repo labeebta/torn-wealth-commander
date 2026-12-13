@@ -263,9 +263,13 @@ class TestRankedWarAndCarry(unittest.TestCase):
                 state_label="upcoming",
             )
             sent3 = dn2.evaluate_and_notify(prof_1h, {}, {"ok": False}, state_store=store2)
-            self.assertEqual(sent3, ["rw_1h"])
-            self.assertEqual(session.post.call_args.args[0], webhooks["combat"])
-            self.assertEqual(session.post.call_args.kwargs["json"]["content"], "<@987654>")
+            self.assertEqual(sent3, ["rw_1h", "rw_no_fly"])
+            combat_call = session.post.call_args_list[-2]
+            travel_call = session.post.call_args_list[-1]
+            self.assertEqual(combat_call.args[0], webhooks["combat"])
+            self.assertEqual(combat_call.kwargs["json"]["content"], "<@987654>")
+            self.assertEqual(travel_call.args[0], webhooks["travel"])
+            self.assertNotIn("content", travel_call.kwargs["json"])
 
             # 4) War started -> 'started' URGENT embed with <@ID> mention on combat channel
             prof_live = _rw_profile(
@@ -328,10 +332,10 @@ class TestRankedWarAndCarry(unittest.TestCase):
                 state_label="upcoming",
             )
             sent = dn.evaluate_and_notify(prof_1h_cold_start, {}, {"ok": False}, state_store=store)
-            self.assertEqual(sent, ["rw_1h"])
-            self.assertEqual(session.post.call_count, 1)
+            self.assertEqual(sent, ["rw_1h", "rw_no_fly"])
+            self.assertEqual(session.post.call_count, 2)
             self.assertEqual(store.get_notified_rw_milestones(9901), ["matched", "24h", "1h"])
-            # Next cycle must not back-fire matched or 24h
+            # Next cycle must not back-fire matched/24h or repeat rw_no_fly within 1h cooldown
             self.assertEqual(dn.evaluate_and_notify(prof_1h_cold_start, {}, {"ok": False}, state_store=store), [])
 
     def test_smart_flight_rw_banner_and_dynamic_cash_to_carry(self) -> None:

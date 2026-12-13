@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 
 import attack_intel
 import config
+import liquidation_advisor
 
 
 class LocalStateStore:
@@ -44,7 +46,12 @@ class LocalStateStore:
                 data = json.load(fh)
             if not isinstance(data, dict):
                 return self._default_state()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            print(
+                f"[LOCAL_STATE] Failed to load {self.path} ({exc}); resetting to default state.",
+                file=sys.stderr,
+                flush=True,
+            )
             return self._default_state()
 
         state = self._default_state()
@@ -411,8 +418,13 @@ class LocalStateStore:
         val = self.load().get("excess_blood_bags_alert_state")
         return dict(val) if isinstance(val, dict) else None
 
-    def mark_excess_blood_bags_alerted(self, report: dict[str, Any]) -> dict[str, Any]:
-        """Persist the latest notified excess filled blood bag snapshot to prevent cycle spam."""
+    def mark_excess_blood_bags_alerted(
+        self,
+        report: dict[str, Any],
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist the latest notified excess filled blood bag snapshot and timestamp."""
+        stamp = float(time.time() if now_ts is None else now_ts)
         record = {
             "total_sellable_qty": int(report.get("total_sellable_qty") or 0),
             "non_matching_item_ids": sorted(
@@ -421,7 +433,8 @@ class LocalStateStore:
             "sellable_by_id": {
                 str(k): int(v) for k, v in (report.get("sellable_by_id") or {}).items()
             },
-            "alerted_at_utc": datetime.now(timezone.utc).isoformat(),
+            "last_alerted_ts": stamp,
+            "alerted_at_utc": datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat(),
         }
         state = self.load()
         state["excess_blood_bags_alert_state"] = record
@@ -438,9 +451,12 @@ class LocalStateStore:
     def should_alert_excess_blood_bags(
         self,
         report: dict[str, Any] | None,
-        delta_threshold: int = config.EXCESS_BLOOD_BAG_DELTA_THRESHOLD,
+        *,
+        now_ts: float | None = None,
+        cooldown_seconds: int = config.EXCESS_BLOOD_BAG_HOURLY_COOLDOWN_SECONDS,
+        min_own_excess: int | None = None,
     ) -> tuple[bool, str]:
-        """Decide whether excess filled blood bags should trigger a Discord alert right now."""
+        """Decide whether qualifying excess filled blood bags should trigger an hourly Discord alert."""
         if not isinstance(report, dict) or not report.get("has_excess"):
             self.clear_excess_blood_bags_alert_state()
             return False, "no_excess"
@@ -450,23 +466,32 @@ class LocalStateStore:
             self.clear_excess_blood_bags_alert_state()
             return False, "no_excess"
 
-        curr_non_matching = {int(x) for x in (report.get("non_matching_item_ids") or [])}
+        hourly = liquidation_advisor.filter_hourly_excess_blood_bags(
+            report,
+            min_own_excess=min_own_excess,
+        )
+        if not hourly.get("has_excess"):
+            return False, "below_hourly_threshold"
+
         prev = self.get_excess_blood_bags_alert_state()
         if not prev:
-            return True, "initial_excess"
+            return True, "hourly_excess"
 
-        prev_non_matching = {int(x) for x in (prev.get("non_matching_item_ids") or [])}
-        new_types = curr_non_matching - prev_non_matching
-        if new_types:
-            return True, "new_non_matching_type"
+        last_ts_val = prev.get("last_alerted_ts")
+        last_ts: float | None = None
+        if isinstance(last_ts_val, (int, float)):
+            last_ts = float(last_ts_val)
+        elif prev.get("alerted_at_utc"):
+            try:
+                last_ts = datetime.fromisoformat(str(prev["alerted_at_utc"])).timestamp()
+            except ValueError:
+                last_ts = None
 
-        prev_total = int(prev.get("total_sellable_qty") or 0)
-        delta = curr_total - prev_total
-        if delta >= max(1, int(delta_threshold)):
-            return True, f"delta_+{delta}"
+        if last_ts is None:
+            return True, "hourly_excess"
 
-        if curr_total < prev_total or len(curr_non_matching) < len(prev_non_matching):
-            self.mark_excess_blood_bags_alerted(report)
-            return False, "reduced"
+        current_ts = float(time.time() if now_ts is None else now_ts)
+        if (current_ts - last_ts) >= max(0, int(cooldown_seconds)):
+            return True, "hourly_excess"
 
-        return False, "deduped"
+        return False, "hourly_throttled"

@@ -50,7 +50,7 @@ def _sample_profile(*, is_in_torn: bool = True, has_bazaar: bool = True) -> dict
             "stocks_value": 100_000_000,
             "city_bank": {"amount": 850_000_000, "until": 1_800_200_000, "time_left": 100_000, "is_matured": False},
         },
-        "cooldowns": {"medical": 10_000, "max_medical": 21_600, "drug": 1000, "booster": 0},
+        "cooldowns": {"medical": 21_600, "max_medical": 21_600, "drug": 1000, "booster": 0},
         "bars": {"life": {"current": 500, "maximum": 1000}, "energy": {"current": 50, "maximum": 100}, "nerve": {"current": 10, "maximum": 70}},
         "faction": {"ranked_war": {"suppress_long_haul": False}, "chain": {}},
         "organized_crime": {"active": False, "suppress_overseas_alerts": False},
@@ -175,7 +175,7 @@ class BloodBagLiquidationTests(unittest.TestCase):
             store1 = local_state.LocalStateStore(state_path)
             dn1, sess1 = _make_notifier()
             rep_initial = liquidation_advisor.analyze_excess_blood_bags(
-                owned_counts={732: 118, 734: 12, 1012: 5},
+                owned_counts={732: 155, 734: 12, 1012: 8},
                 market_items=market,
                 user_blood_type="A+",
             )
@@ -190,7 +190,7 @@ class BloodBagLiquidationTests(unittest.TestCase):
             self.assertNotIn("excess_blood_bags", sent_fly)
             self.assertEqual(sess1.post.call_count, 0)
 
-            # Cycle 1 in Torn -> fires once on 'finance' channel (never 'status')
+            # Cycle 1 in Torn -> fires once on 'finance' channel (Irradiated excluded from hourly alert)
             sent_c1 = dn1.evaluate_and_notify(
                 _sample_profile(is_in_torn=True),
                 {"sets": {}, "blood_bags": {}},
@@ -205,8 +205,12 @@ class BloodBagLiquidationTests(unittest.TestCase):
             embed = sess1.post.call_args.kwargs["json"]["embeds"][0]
             self.assertIn("Blood Bag : A+", embed["description"])
             self.assertIn("Blood Bag : B+", embed["description"])
+            self.assertNotIn("Blood Bag : Irradiated", embed["description"])
+            self.assertIn("Mkt:", embed["description"])
+            self.assertIn("Rec (-2%):", embed["description"])
+            self.assertIn("Total:", embed["description"])
 
-            # Cycle 2 unchanged after store reload + fresh notifier -> deduped (0 posts)
+            # Cycle 2 within 1 hour after store reload + fresh notifier -> throttled (0 posts)
             store2 = local_state.LocalStateStore(state_path)
             dn2, sess2 = _make_notifier()
             sent_c2 = dn2.evaluate_and_notify(
@@ -220,9 +224,9 @@ class BloodBagLiquidationTests(unittest.TestCase):
             self.assertNotIn("excess_blood_bags", sent_c2)
             self.assertEqual(sess2.post.call_count, 0)
 
-            # Cycle 3: +5 more A+ (total +5 < +10) -> still deduped
-            rep_plus5 = liquidation_advisor.analyze_excess_blood_bags(
-                owned_counts={732: 123, 734: 12, 1012: 5},
+            # Even if +15 more A+ or new O+ arrive within 1h -> still hourly throttled
+            rep_new_type = liquidation_advisor.analyze_excess_blood_bags(
+                owned_counts={732: 170, 734: 12, 738: 1, 1012: 8},
                 market_items=market,
                 user_blood_type="A+",
             )
@@ -232,33 +236,15 @@ class BloodBagLiquidationTests(unittest.TestCase):
                 {"ok": True, "high_stock_alerts": []},
                 bag_state={"empty_blood_bags": 50, "low_stock": False},
                 state_store=store2,
-                excess_blood_report=rep_plus5,
+                excess_blood_report=rep_new_type,
             )
             self.assertNotIn("excess_blood_bags", sent_c3)
 
-            # Cycle 4: +5 more A+ (total +10 >= threshold) -> re-alerts
-            rep_plus10 = liquidation_advisor.analyze_excess_blood_bags(
-                owned_counts={732: 128, 734: 12, 1012: 5},
-                market_items=market,
-                user_blood_type="A+",
-            )
+            # After 60 minutes -> re-alerts on hourly cadence
+            st = store2.load()
+            st["excess_blood_bags_alert_state"]["last_alerted_ts"] -= 3601
+            store2.save(st)
             sent_c4 = dn2.evaluate_and_notify(
-                _sample_profile(is_in_torn=True),
-                {"sets": {}, "blood_bags": {}},
-                {"ok": True, "high_stock_alerts": []},
-                bag_state={"empty_blood_bags": 50, "low_stock": False},
-                state_store=store2,
-                excess_blood_report=rep_plus10,
-            )
-            self.assertIn("excess_blood_bags", sent_c4)
-
-            # Cycle 5: new non-matching O+ (738) appears (delta +1 < 10) -> re-alerts immediately
-            rep_new_type = liquidation_advisor.analyze_excess_blood_bags(
-                owned_counts={732: 128, 734: 12, 738: 1, 1012: 5},
-                market_items=market,
-                user_blood_type="A+",
-            )
-            sent_c5 = dn2.evaluate_and_notify(
                 _sample_profile(is_in_torn=True),
                 {"sets": {}, "blood_bags": {}},
                 {"ok": True, "high_stock_alerts": []},
@@ -266,9 +252,9 @@ class BloodBagLiquidationTests(unittest.TestCase):
                 state_store=store2,
                 excess_blood_report=rep_new_type,
             )
-            self.assertIn("excess_blood_bags", sent_c5)
+            self.assertIn("excess_blood_bags", sent_c4)
 
-            # Cycle 6: user sells down to exact reserves -> clears state
+            # User sells down to exact reserves -> clears state
             rep_clear = liquidation_advisor.analyze_excess_blood_bags(
                 owned_counts={732: 100, 1012: 5},
                 market_items=market,

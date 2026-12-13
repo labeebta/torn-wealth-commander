@@ -281,10 +281,13 @@ OC_IMMINENT_WARNING_SECONDS: int = 30 * 60
 OC_SUPPRESS_OVERSEAS_SECONDS: int = 4 * 3600
 BASE_MAX_MEDICAL_COOLDOWN_SECONDS: int = 21_600  # 6 hours base max medical cooldown
 BLOOD_DRAW_COOLDOWN_SECONDS: int = 3_600         # 1 hour added per blood draw
+BLOOD_DRAW_MIN_LIFE_PCT: int = min(100, _parse_non_neg_int_env("BLOOD_DRAW_MIN_LIFE_PCT", 50))
 EMPTY_BLOOD_BAG_LOW_THRESHOLD: int = 15
 USER_BLOOD_TYPE: str = normalize_blood_type(os.getenv("USER_BLOOD_TYPE", ""))
 BLOOD_BAG_RESERVE: int = _parse_non_neg_int_env("BLOOD_BAG_RESERVE", 100)
 IRRADIATED_BLOOD_RESERVE: int = _parse_non_neg_int_env("IRRADIATED_BLOOD_RESERVE", 5)
+BLOOD_BAG_HOURLY_MIN_EXCESS: int = _parse_non_neg_int_env("BLOOD_BAG_HOURLY_MIN_EXCESS", 50)
+EXCESS_BLOOD_BAG_HOURLY_COOLDOWN_SECONDS: int = 3600
 EXCESS_BLOOD_BAG_DELTA_THRESHOLD: int = 10
 
 # Bazaar Price Monitor settings
@@ -465,8 +468,9 @@ ALERT_COOLDOWNS: dict[str, int] = {
     "overseas_stock": 600,
     "oc_no_fly": 3600,
     "oc_imminent": 600,
+    "rw_no_fly": 3600,
     "low_empty_blood_bags": 3600,
-    "excess_blood_bags": 300,
+    "excess_blood_bags": 3600,
     "bazaar_reprice": 3300,
     "display_case_collector": 3600,
     "liquidation_advisor": 3600,

@@ -173,7 +173,7 @@ class StocksPortfolioAndAlertsTests(unittest.TestCase):
                 "stocks_value": 150_000_000,
                 "city_bank": {"amount": 850_000_000, "until": term_until, "time_left": 72_000, "is_matured": False},
             },
-            "cooldowns": {"medical": 10_000, "max_medical": 21_600},
+            "cooldowns": {"medical": 21_600, "max_medical": 21_600},
             "bars": {"life": {"current": 500, "maximum": 1000}},
         }
         stocks_summary = {"ok": True, "total_value": 150_000_000, "ready_dividends": []}
@@ -325,7 +325,7 @@ class StocksPortfolioAndAlertsTests(unittest.TestCase):
                 "stocks_value": 100_000_000,
                 "city_bank": {"amount": 850_000_000, "until": 1_800_100_000, "time_left": 72_000, "is_matured": False},
             },
-            "cooldowns": {"medical": 10_000, "max_medical": 21_600},
+            "cooldowns": {"medical": 21_600, "max_medical": 21_600},
             "bars": {"life": {"current": 500, "maximum": 1000}},
         }
         sent = dn.evaluate_and_notify(

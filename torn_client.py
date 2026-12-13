@@ -358,7 +358,7 @@ def parse_ranked_wars(
             continue
         winner = war.get("winner")
         end_ts = war.get("end")
-        if winner is None and (end_ts is None or int(end_ts) > current_ts):
+        if winner in (None, 0, "") and (end_ts in (None, 0, "") or int(end_ts) > current_ts):
             unfinished.append(war)
 
     if not unfinished:
@@ -424,6 +424,31 @@ def parse_ranked_wars(
         "suppress_long_haul": suppress_long_haul,
         "error": None,
     }
+
+
+def _refresh_cached_ranked_war(cached: dict[str, Any], now: float) -> dict[str, Any]:
+    """Return a copy of cached ranked war state with countdown/active flags updated to `now`."""
+    rw_cached = dict(cached)
+    if rw_cached.get("start") and rw_cached.get("state") in ("upcoming", "scheduled"):
+        start_ts = int(rw_cached["start"])
+        if start_ts <= now:
+            rw_cached["state"] = "active"
+            rw_cached["starts_in"] = 0
+            rw_cached["rw_time_left_seconds"] = 0
+            rw_cached["rw_is_active"] = True
+            rw_cached["rw_is_upcoming"] = False
+            rw_cached["suppress_long_haul"] = True
+        else:
+            starts_in = max(0, int(start_ts - now))
+            rw_cached["starts_in"] = starts_in
+            rw_cached["rw_time_left_seconds"] = starts_in
+            rw_cached["rw_is_active"] = False
+            rw_cached["rw_is_upcoming"] = True
+            rw_cached["state"] = (
+                "upcoming" if starts_in <= config.RW_NO_FLY_HOURS * 3600 else "scheduled"
+            )
+            rw_cached["suppress_long_haul"] = rw_cached["state"] == "upcoming"
+    return rw_cached
 
 
 def _parse_override_mode(raw_mode: str | None) -> bool | None:
@@ -995,8 +1020,18 @@ class TornClient:
 
             if include_faction:
                 rw_res = self.fetch_faction_ranked_wars(now=now, my_faction_id=faction_id)
-                faction_details["ranked_war"] = rw_res
-                self._last_ranked_war = dict(rw_res)
+                if rw_res.get("ok"):
+                    faction_details["ranked_war"] = rw_res
+                    self._last_ranked_war = dict(rw_res)
+                elif self._last_ranked_war and not rw_res.get("permission_error"):
+                    rw_cached = _refresh_cached_ranked_war(self._last_ranked_war, now)
+                    self._last_ranked_war = dict(rw_cached)
+                    faction_details["ranked_war"] = rw_cached
+                    rw_res = rw_cached
+                else:
+                    faction_details["ranked_war"] = rw_res
+                    if rw_res.get("permission_error"):
+                        self._last_ranked_war = None
                 try:
                     fac_data = self._request("faction", params={"selections": "basic,wars"})
                     wars_data = fac_data.get("wars") or {}
@@ -1016,27 +1051,7 @@ class TornClient:
                     faction_details["in_active_war"] = bool(rw_res.get("state") == "active")
             else:
                 if self._last_ranked_war:
-                    rw_cached = dict(self._last_ranked_war)
-                    if rw_cached.get("start") and rw_cached.get("state") in ("upcoming", "scheduled"):
-                        start_ts = int(rw_cached["start"])
-                        if start_ts <= now:
-                            rw_cached["state"] = "active"
-                            rw_cached["starts_in"] = 0
-                            rw_cached["rw_time_left_seconds"] = 0
-                            rw_cached["rw_is_active"] = True
-                            rw_cached["rw_is_upcoming"] = False
-                            rw_cached["suppress_long_haul"] = True
-                        else:
-                            starts_in = int(start_ts - now)
-                            rw_cached["starts_in"] = starts_in
-                            rw_cached["rw_time_left_seconds"] = starts_in
-                            rw_cached["rw_is_active"] = False
-                            rw_cached["rw_is_upcoming"] = True
-                            rw_cached["state"] = (
-                                "upcoming" if starts_in <= config.RW_NO_FLY_HOURS * 3600 else "scheduled"
-                            )
-                            rw_cached["suppress_long_haul"] = rw_cached["state"] == "upcoming"
-                    faction_details["ranked_war"] = rw_cached
+                    faction_details["ranked_war"] = _refresh_cached_ranked_war(self._last_ranked_war, now)
                 if self._last_faction_details and self._last_faction_details.get("id") == faction_id:
                     faction_details["wars"] = self._last_faction_details.get("wars", {})
                     faction_details["in_active_war"] = bool(

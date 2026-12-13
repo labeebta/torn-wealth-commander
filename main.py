@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1612,6 +1613,7 @@ def run_worker(no_discord: bool = False) -> int:
             print(f"[Cycle #{cycle_num}] Torn API error: {exc}", file=sys.stderr, flush=True)
         except Exception as exc:
             print(f"[Cycle #{cycle_num}] Unexpected error: {exc}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
 
         next_interval = compute_next_user_poll_interval(cached_profile)
         elapsed = time.monotonic() - cycle_start

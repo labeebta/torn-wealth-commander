@@ -210,11 +210,11 @@ class StrictBloodAndBagTests(unittest.TestCase):
         arb = {"sets": {}, "blood_bags": {}}
         yata_empty = {"ok": True, "high_stock_alerts": []}
 
-        # Fail 1: Life not 100%
+        # Fail 1: Life below safe threshold (< 50%)
         dn, _ = _mock_notifier()
         self.assertNotIn(
             "med_cooldown_zero",
-            dn.evaluate_and_notify(_base_profile(life_curr=1800, life_max=1842, med_cd=0), arb, yata_empty),
+            dn.evaluate_and_notify(_base_profile(life_curr=700, life_max=1842, med_cd=0), arb, yata_empty),
         )
         # Fail 2: Not in Torn or Hospital
         self.assertNotIn(

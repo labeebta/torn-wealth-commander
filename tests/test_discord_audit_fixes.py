@@ -295,15 +295,16 @@ class TestDiscordAuditFixes(unittest.TestCase):
                 "life": {"current": 500, "maximum": 1000},
             }
             sent1 = dn.evaluate_and_notify(prof_rw_1h, {"sets": {}, "blood_bags": {}}, {"ok": False}, state_store=store)
-            self.assertEqual(sent1, ["rw_1h"])
-            self.assertEqual(sess.post.call_count, 1)
-            self.assertEqual(sess.post.call_args.args[0], "https://discord.invalid/combat")
+            self.assertEqual(sent1, ["rw_1h", "rw_no_fly"])
+            self.assertEqual(sess.post.call_count, 2)
+            self.assertEqual(sess.post.call_args_list[0].args[0], "https://discord.invalid/combat")
+            self.assertEqual(sess.post.call_args_list[1].args[0], "https://discord.invalid/travel")
             self.assertEqual(store.get_notified_rw_milestones(9101), ["matched", "24h", "1h"])
 
-            # Subsequent cycle with same state must send 0 RW alerts (no back-firing of matched/24h)
+            # Subsequent cycle with same state must send 0 RW alerts (no back-firing of matched/24h or rw_no_fly)
             sent2 = dn.evaluate_and_notify(prof_rw_1h, {"sets": {}, "blood_bags": {}}, {"ok": False}, state_store=store)
             self.assertEqual(sent2, [])
-            self.assertEqual(sess.post.call_count, 1)
+            self.assertEqual(sess.post.call_count, 2)
 
     def test_direct_resale_omits_you_own_and_forwards_fallback_context(self) -> None:
         yata_data = _uk_yata(age_seconds=45)

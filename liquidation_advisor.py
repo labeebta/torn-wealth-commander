@@ -160,6 +160,12 @@ def analyze_excess_blood_bags(
             items_catalog=items_catalog,
         )
         total_val = sell_qty * unit_val
+        rec_price = (
+            max(1, int(unit_val * (1.0 - config.BAZAAR_UNDERCUT_PERCENT)))
+            if unit_val > 0
+            else 0
+        )
+        rec_total = sell_qty * rec_price
         sellable_bags.append(
             {
                 "item_id": iid,
@@ -176,6 +182,8 @@ def analyze_excess_blood_bags(
                 "sellable_qty": sell_qty,
                 "unit_value": unit_val,
                 "total_value": total_val,
+                "recommended_price": rec_price,
+                "recommended_total": rec_total,
             }
         )
 
@@ -190,6 +198,7 @@ def analyze_excess_blood_bags(
 
     total_sellable_qty = sum(int(r["sellable_qty"]) for r in sellable_bags)
     total_estimated_value = sum(int(r["total_value"]) for r in sellable_bags)
+    total_recommended_value = sum(int(r["recommended_total"]) for r in sellable_bags)
     non_matching_ids = sorted(
         int(r["item_id"])
         for r in sellable_bags
@@ -206,7 +215,103 @@ def analyze_excess_blood_bags(
         "sellable_bags": sellable_bags,
         "total_sellable_qty": total_sellable_qty,
         "total_estimated_value": total_estimated_value,
+        "total_recommended_value": total_recommended_value,
         "has_excess": total_sellable_qty > 0,
+        "non_matching_item_ids": non_matching_ids,
+        "sellable_by_id": sellable_by_id,
+    }
+
+
+def filter_hourly_excess_blood_bags(
+    report: dict[str, Any] | None,
+    *,
+    min_own_excess: int | None = None,
+) -> dict[str, Any]:
+    """Filter excess blood bags for hourly alerts (own >= 50, non-matching >= 1, exclude Irradiated)."""
+    eff_min = max(
+        1,
+        int(config.BLOOD_BAG_HOURLY_MIN_EXCESS if min_own_excess is None else min_own_excess),
+    )
+    if not isinstance(report, dict) or not report.get("ok"):
+        return {
+            "ok": False,
+            "user_blood_type": str((report or {}).get("user_blood_type") or ""),
+            "mode": str((report or {}).get("mode") or "combined_fallback"),
+            "blood_bag_reserve": int((report or {}).get("blood_bag_reserve") or config.BLOOD_BAG_RESERVE),
+            "irradiated_reserve": int((report or {}).get("irradiated_reserve") or config.IRRADIATED_BLOOD_RESERVE),
+            "sellable_bags": [],
+            "total_sellable_qty": 0,
+            "total_estimated_value": 0,
+            "total_recommended_value": 0,
+            "has_excess": False,
+            "non_matching_item_ids": [],
+            "sellable_by_id": {},
+        }
+
+    eff_type = config.normalize_blood_type(report.get("user_blood_type"))
+    std_rows = [
+        dict(row)
+        for row in (report.get("sellable_bags") or [])
+        if isinstance(row, dict)
+        and not row.get("is_irradiated")
+        and int(row.get("item_id") or 0) != config.IRRADIATED_BLOOD_BAG_ID
+        and int(row.get("sellable_qty") or 0) > 0
+    ]
+
+    qualifying: list[dict[str, Any]] = []
+    if eff_type:
+        for row in std_rows:
+            qty = int(row.get("sellable_qty") or 0)
+            is_own = bool(row.get("is_user_blood_type")) or (
+                config.normalize_blood_type(row.get("blood_type")) == eff_type
+            )
+            if is_own:
+                if qty >= eff_min:
+                    qualifying.append(row)
+            else:
+                if qty >= 1:
+                    qualifying.append(row)
+    else:
+        combined_std_qty = sum(int(r.get("sellable_qty") or 0) for r in std_rows)
+        if combined_std_qty >= eff_min:
+            qualifying = std_rows
+
+    total_qty = sum(int(r.get("sellable_qty") or 0) for r in qualifying)
+    total_val = sum(int(r.get("total_value") or 0) for r in qualifying)
+    total_rec = sum(
+        int(
+            r.get("recommended_total")
+            if r.get("recommended_total") is not None
+            else int(r.get("sellable_qty") or 0)
+            * (
+                int(r.get("recommended_price") or 0)
+                or (
+                    max(1, int(int(r.get("unit_value") or 0) * (1.0 - config.BAZAAR_UNDERCUT_PERCENT)))
+                    if int(r.get("unit_value") or 0) > 0
+                    else 0
+                )
+            )
+        )
+        for r in qualifying
+    )
+    non_matching_ids = sorted(
+        int(r["item_id"])
+        for r in qualifying
+        if eff_type and not r.get("is_user_blood_type")
+    )
+    sellable_by_id = {int(r["item_id"]): int(r["sellable_qty"]) for r in qualifying}
+
+    return {
+        "ok": True,
+        "user_blood_type": eff_type,
+        "mode": report.get("mode") or ("blood_type" if eff_type else "combined_fallback"),
+        "blood_bag_reserve": int(report.get("blood_bag_reserve") or 0),
+        "irradiated_reserve": int(report.get("irradiated_reserve") or 0),
+        "sellable_bags": qualifying,
+        "total_sellable_qty": total_qty,
+        "total_estimated_value": total_val,
+        "total_recommended_value": total_rec,
+        "has_excess": total_qty > 0,
         "non_matching_item_ids": non_matching_ids,
         "sellable_by_id": sellable_by_id,
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import requests
 
 import config
+import liquidation_advisor
 import yata_client
 
 COLOR_URGENT = 0xE74C3C      # Red
@@ -243,6 +245,7 @@ class DiscordNotifier:
         self._rw_milestones_sent: dict[str, set[str]] = {}
         self._drug_ready_notified: bool = False
         self._last_excess_blood_state: dict[str, Any] | None = None
+        self._last_excess_blood_alert_ts: float | None = None
 
     def resolve_webhook_url(self, channel: str = "status") -> str:
         """Resolve webhook URL for a logical channel with safe fallback."""
@@ -299,7 +302,14 @@ class DiscordNotifier:
     ) -> bool:
         """Post a Discord webhook embed to the resolved channel if enabled and outside cooldown."""
         target_url = self.resolve_webhook_url(channel)
-        if not self.enabled or not target_url:
+        if not self.enabled:
+            return False
+        if not target_url:
+            print(
+                f"[DISCORD] Webhook unconfigured for channel '{channel}' (alert '{alert_key}'); skipping delivery.",
+                file=sys.stderr,
+                flush=True,
+            )
             return False
         if not bypass_cooldown and not self.can_send(alert_key, cooldown_seconds=cooldown_seconds):
             return False
@@ -325,12 +335,25 @@ class DiscordNotifier:
 
         try:
             resp = self.session.post(target_url, json=payload, timeout=10)
-        except requests.RequestException:
+        except requests.RequestException as exc:
+            print(
+                f"[DISCORD] Webhook request failed for channel '{channel}' (alert '{alert_key}'): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
             return False
 
         if resp.status_code in (200, 204):
             self._last_sent[alert_key] = time.monotonic()
             return True
+        raw_body = getattr(resp, "text", None)
+        body_snippet = raw_body.strip().replace("\n", " ")[:300] if isinstance(raw_body, str) else ""
+        print(
+            f"[DISCORD] Webhook HTTP {resp.status_code} for channel '{channel}' (alert '{alert_key}'): "
+            f"{body_snippet or '<empty body>'}",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
 
     def send_startup_test(
@@ -656,6 +679,38 @@ class DiscordNotifier:
             channel="finance",
         )
 
+    @staticmethod
+    def _format_blood_bag_price_parts(row: dict[str, Any]) -> tuple[str, str, str]:
+        """Return formatted (Mkt, Rec -2%, Total) strings for any blood bag row."""
+        unit_mkt = int(
+            row.get("lowest_market_price")
+            or row.get("reference_market_price")
+            or row.get("unit_value")
+            or 0
+        )
+        rec_price = int(
+            row.get("recommended_price")
+            or (
+                max(1, int(unit_mkt * (1.0 - config.BAZAAR_UNDERCUT_PERCENT)))
+                if unit_mkt > 0
+                else 0
+            )
+        )
+        qty = int(
+            row.get("recommended_qty")
+            if row.get("recommended_qty") is not None
+            else (row.get("sellable_qty") or 0)
+        )
+        line_total = int(
+            row.get("line_total")
+            if row.get("line_total") is not None
+            else (qty * rec_price if rec_price > 0 else int(row.get("total_value") or 0))
+        )
+        mkt_str = _fmt_money(unit_mkt) if unit_mkt > 0 else "N/A"
+        rec_str = _fmt_money(rec_price) if rec_price > 0 else "N/A"
+        total_str = _fmt_money(line_total) if line_total > 0 else "N/A"
+        return mkt_str, rec_str, total_str
+
     def send_liquidation_alert(self, liquidation_report: dict[str, Any]) -> bool:
         """Send one consolidated standard embed highlighting today's mug-safe Bazaar batch at -2%."""
         if not liquidation_report.get("ok"):
@@ -705,7 +760,7 @@ class DiscordNotifier:
                     f"- **[{tag}] `{item['name']}`** — List **{int(item['recommended_qty']):,} of "
                     f"{int(item['sellable_qty']):,} excess**{reserve_note}\n"
                     f"  Mkt: {mkt_str} -> **Rec (-2%): {_fmt_money(item.get('recommended_price'))}** | "
-                    f"Line Total: **{_fmt_money(item.get('line_total'))}**"
+                    f"Total: **{_fmt_money(item.get('line_total'))}**"
                 )
                 if len("\n".join(lines + [line])) > 3450:
                     break
@@ -726,10 +781,11 @@ class DiscordNotifier:
                 lines.append("")
                 lines.append("**Excess Filled Blood Bags:**")
                 for b in extra_blood:
-                    b_val = _fmt_money(b.get("total_value")) if int(b.get("unit_value") or 0) > 0 else "N/A"
+                    mkt_str, rec_str, total_str = self._format_blood_bag_price_parts(b)
                     b_line = (
                         f"- `{b['name']}` — Sell **x{int(b['sellable_qty']):,}** "
-                        f"*(kept {int(b.get('reserve_kept') or 0)} reserve)* | Est.: **{b_val}**"
+                        f"*(kept {int(b.get('reserve_kept') or 0)} reserve)*\n"
+                        f"  Mkt: {mkt_str} -> **Rec (-2%): {rec_str}** | Total: **{total_str}**"
                     )
                     if len("\n".join(lines + [b_line])) > 3450:
                         break
@@ -791,10 +847,11 @@ class DiscordNotifier:
                 lines.append("")
                 lines.append(header)
                 for b in blood_bags_legacy:
-                    b_val = _fmt_money(b.get("total_value")) if int(b.get("unit_value") or 0) > 0 else "N/A"
+                    mkt_str, rec_str, total_str = self._format_blood_bag_price_parts(b)
                     line = (
-                        f"- `{b['name']}` (x{int(b['sellable_qty']):,}): **{b_val}** "
-                        f"*(kept {int(b.get('reserve_kept') or 0)} reserve)*"
+                        f"- `{b['name']}` — Sell **x{int(b['sellable_qty']):,}** "
+                        f"*(kept {int(b.get('reserve_kept') or 0)} reserve)*\n"
+                        f"  Mkt: {mkt_str} -> **Rec (-2%): {rec_str}** | Total: **{total_str}**"
                     )
                     if len("\n".join(lines + [line])) > 3500:
                         break
@@ -945,14 +1002,23 @@ class DiscordNotifier:
             )
 
         lines: list[str] = [header, ""]
+        computed_rec_total = 0
         for row in sellable:
-            val_txt = _fmt_money(row.get("total_value")) if int(row.get("unit_value") or 0) > 0 else "N/A"
+            mkt_str, rec_str, total_str = self._format_blood_bag_price_parts(row)
+            sell_qty = int(row.get("sellable_qty") or 0)
+            unit_mkt = int(row.get("lowest_market_price") or row.get("reference_market_price") or row.get("unit_value") or 0)
+            rec_unit = int(
+                row.get("recommended_price")
+                or (max(1, int(unit_mkt * (1.0 - config.BAZAAR_UNDERCUT_PERCENT))) if unit_mkt > 0 else 0)
+            )
+            computed_rec_total += int(row.get("recommended_total") or (sell_qty * rec_unit))
             lines.append(
-                f"- `{row['name']}` — Sell **x{int(row['sellable_qty']):,}** "
-                f"*(kept {int(row.get('reserve_kept') or 0)} reserve | owned {int(row.get('owned_qty') or 0)})* "
-                f"| Est.: **{val_txt}**"
+                f"- `{row['name']}` — Sell **x{sell_qty:,}** "
+                f"*(kept {int(row.get('reserve_kept') or 0)} reserve | owned {int(row.get('owned_qty') or 0)})*\n"
+                f"  Mkt: {mkt_str} -> **Rec (-2%): {rec_str}** | Total: **{total_str}**"
             )
 
+        display_total = computed_rec_total or int(report.get("total_recommended_value") or 0) or total_val
         if trigger_reason:
             lines.append("")
             lines.append(f"*Trigger:* `{trigger_reason}`")
@@ -964,7 +1030,7 @@ class DiscordNotifier:
             color=COLOR_PROFIT,
             fields=[
                 {"name": "Sellable Bags", "value": f"{total_qty:,}", "inline": True},
-                {"name": "Est. Market Value", "value": _fmt_money(total_val) if total_val > 0 else "N/A", "inline": True},
+                {"name": "Est. Bazaar Value (-2%)", "value": _fmt_money(display_total) if display_total > 0 else "N/A", "inline": True},
                 {"name": "Reserve Mode", "value": mode_label, "inline": True},
             ],
             urgent=False,
@@ -1447,9 +1513,9 @@ class DiscordNotifier:
                             sent.append("rw_matched")
 
         in_torn_okay = (
-            travel.get("destination") == "Torn"
+            str(travel.get("destination") or "").strip().lower() == "torn"
             and bool(travel.get("is_in_torn"))
-            and status_state == "Okay"
+            and status_state.strip().lower() == "okay"
         )
 
         # 4b. URGENT: Active Faction Chain Timer < 90s (current >= 10, in Torn & Okay, energy >= 25)
@@ -1476,19 +1542,53 @@ class DiscordNotifier:
             if ok:
                 sent.append("chain_timer_urgent")
 
-        # 5. STANDARD: Strict Blood Extraction Reminder (ALL 3 conditions required)
+        # 5. STANDARD: Blood Extraction Reminder (safe life %, Torn & Okay, med cooldown room, empty bags > 0)
         life_curr = int(life_bar.get("current") or 0)
         life_max = int(life_bar.get("maximum") or 0)
-        life_full = life_max > 0 and life_curr >= life_max
+        life_pct = (life_curr / life_max * 100.0) if life_max > 0 else 0.0
+        life_allows_draw = life_max > 0 and life_pct >= config.BLOOD_DRAW_MIN_LIFE_PCT
         med_cd = int(cooldowns.get("medical") or 0)
         max_med_cd = int(cooldowns.get("max_medical") or config.BASE_MAX_MEDICAL_COOLDOWN_SECONDS)
         med_allows_draw = (med_cd == 0) or (med_cd + config.BLOOD_DRAW_COOLDOWN_SECONDS <= max_med_cd)
+        empty_bags_known: int | None = None
+        if isinstance(bag_state, dict) and bag_state.get("empty_blood_bags") is not None:
+            empty_bags_known = int(bag_state["empty_blood_bags"])
+        elif isinstance(owned_counts, dict) and config.EMPTY_BLOOD_BAG_ID in owned_counts:
+            empty_bags_known = int(owned_counts[config.EMPTY_BLOOD_BAG_ID])
+        has_empty_bags = empty_bags_known is None or empty_bags_known > 0
 
-        if in_torn_okay and life_full and med_allows_draw:
+        if in_torn_okay and life_allows_draw and med_allows_draw and has_empty_bags:
             blood_summary = arbitrage_data.get("blood_bags") or {}
-            best_bag = blood_summary.get("best_bag") or {}
+            empty_bag_price = blood_summary.get("empty_bag_price")
+            if empty_bag_price is None and isinstance(market_items, dict):
+                empty_entry = market_items.get(config.EMPTY_BLOOD_BAG_ID) or {}
+                if isinstance(empty_entry, dict):
+                    empty_bag_price = empty_entry.get("lowest_price")
+            user_btype = config.normalize_blood_type(config.USER_BLOOD_TYPE)
             extra = ""
-            if best_bag:
+            if user_btype:
+                user_bag_id = next(
+                    (iid for iid, btype in config.STANDARD_BLOOD_BAG_TYPES.items() if btype == user_btype),
+                    None,
+                )
+                user_bag_row = next(
+                    (b for b in (blood_summary.get("filled_bags") or []) if b.get("item_id") == user_bag_id),
+                    None,
+                )
+                sell_price = user_bag_row.get("lowest_price") if isinstance(user_bag_row, dict) else None
+                spread = user_bag_row.get("gross_spread") if isinstance(user_bag_row, dict) else None
+                if sell_price is None and isinstance(market_items, dict) and user_bag_id is not None:
+                    mkt_entry = market_items.get(user_bag_id) or {}
+                    if isinstance(mkt_entry, dict) and mkt_entry.get("lowest_price") is not None:
+                        sell_price = int(mkt_entry["lowest_price"])
+                        if empty_bag_price is not None:
+                            spread = sell_price - int(empty_bag_price)
+                if sell_price is not None:
+                    bag_name = config.BLOOD_BAGS.get(user_bag_id or 0, f"Blood Bag : {user_btype}")
+                    spread_part = f" (spread {_fmt_money(spread)})" if spread is not None else ""
+                    extra = f"\nYour Blood Bag (**{bag_name}**): **{_fmt_money(sell_price)}**{spread_part}."
+            elif blood_summary.get("best_bag"):
+                best_bag = blood_summary["best_bag"]
                 extra = (
                     f"\nBest Blood Bag: **{best_bag.get('name')}** at "
                     f"**{_fmt_money(best_bag.get('lowest_price'))}** "
@@ -1498,7 +1598,7 @@ class DiscordNotifier:
                 alert_key="med_cooldown_zero",
                 title="Blood Extraction Ready — Draw Blood Now",
                 description=(
-                    f"In **Torn** (Okay) with **100% Life** ({life_curr}/{life_max}) and "
+                    f"In **Torn** (Okay) with **{life_pct:.0f}% Life** ({life_curr}/{life_max}) and "
                     f"Med Cooldown **{_fmt_duration(med_cd)} / {_fmt_duration(max_med_cd)}** "
                     f"(room for +1h draw).{extra}"
                 ),
@@ -1559,27 +1659,43 @@ class DiscordNotifier:
         # Exact-duration OC/RW filtered recommendations already exclude conflicting flights; legacy path suppresses <=4h OC
         rw_suppress = bool(ranked_war.get("suppress_long_haul"))
         has_exact_filter = bool(flight_recommendation and flight_recommendation.get("exact_duration_filtered"))
+        smart_flight_sent = False
+        all_flights_blocked_by_war = False
+        effective_rec_for_war: dict[str, Any] | None = None
         if in_torn_okay and (has_exact_filter or not oc.get("suppress_overseas_alerts")):
             if flight_recommendation is not None:
-                effective_rec = flight_recommendation
-                if rw_suppress and not flight_recommendation.get("rw_long_haul_suppressed") and not has_exact_filter:
+                effective_rec = dict(flight_recommendation)
+                if rw_is_active or (rw_suppress and not effective_rec.get("rw_long_haul_suppressed") and not has_exact_filter):
                     filtered = [
                         r
-                        for r in (flight_recommendation.get("recommendations") or [])
+                        for r in (effective_rec.get("recommendations") or [])
                         if str(r.get("country_code") or "").lower() not in config.LONG_HAUL_COUNTRIES
                     ]
-                    effective_rec = {
-                        **flight_recommendation,
-                        "rw_long_haul_suppressed": True,
-                        "recommendations": filtered,
-                        "top_pick": filtered[0] if filtered else None,
-                        "runner_ups": filtered[1:3],
-                    }
+                    effective_rec["rw_long_haul_suppressed"] = True
+                    effective_rec["recommendations"] = filtered
+                    effective_rec["top_pick"] = filtered[0] if filtered else None
+                    effective_rec["runner_ups"] = filtered[1:3]
+                    if rw_is_active:
+                        effective_rec["rw_is_active"] = True
+                        if not effective_rec.get("rw_banner"):
+                            effective_rec["rw_banner"] = yata_client.format_ranked_war_banner(
+                                rw_opponent_name=rw_opponent,
+                                rw_start_ts=rw_start_ts,
+                                rw_time_left_seconds=rw_time_left,
+                                rw_is_upcoming=False,
+                                rw_is_active=True,
+                            )
+                effective_rec_for_war = effective_rec
+                if effective_rec.get("ok") and not effective_rec.get("top_pick"):
+                    all_flights_blocked_by_war = bool(
+                        rw_is_active or rw_suppress or effective_rec.get("rw_filtered_countries")
+                    )
                 if self.send_smart_flight_alert(effective_rec):
                     sent.append("overseas_stock")
+                    smart_flight_sent = True
             else:
                 high_stock = yata_data.get("high_stock_alerts") or []
-                if rw_suppress:
+                if rw_suppress or rw_is_active:
                     high_stock = [
                         item
                         for item in high_stock
@@ -1600,6 +1716,61 @@ class DiscordNotifier:
                     )
                     if ok:
                         sent.append("overseas_stock")
+                        smart_flight_sent = True
+
+        # 8a. WARNING: Standalone Ranked War No-Fly Travel Warning (1h cooldown, travel channel)
+        rw_in_no_fly_window = bool(
+            rw_is_upcoming
+            and (
+                (rw_time_left is not None and 0 < int(rw_time_left) <= config.RW_NO_FLY_HOURS * 3600)
+                or rw_state_str == "upcoming"
+                or rw_suppress
+            )
+        )
+        if in_torn_okay and (
+            ((rw_in_no_fly_window or rw_is_active) and all_flights_blocked_by_war)
+            or (rw_in_no_fly_window and not smart_flight_sent)
+        ):
+            rw_warn_banner = (
+                (effective_rec_for_war.get("rw_banner") if isinstance(effective_rec_for_war, dict) else None)
+                or yata_client.format_ranked_war_banner(
+                    rw_opponent_name=rw_opponent,
+                    rw_start_ts=rw_start_ts,
+                    rw_time_left_seconds=rw_time_left,
+                    rw_is_upcoming=rw_is_upcoming,
+                    rw_is_active=rw_is_active,
+                )
+            )
+            warn_lines: list[str] = [
+                rw_warn_banner
+                or f"⚔️ Ranked War against **{rw_opponent}** is within the {config.RW_NO_FLY_HOURS}h no-fly window."
+            ]
+            if all_flights_blocked_by_war:
+                supp_reason = (effective_rec_for_war or {}).get("suppression_reason")
+                warn_lines.append(
+                    f"**Blocked Flights:** {supp_reason}"
+                    if supp_reason
+                    else "All available overseas flights conflict with the Ranked War window — stay in Torn!"
+                )
+            else:
+                warn_lines.append(
+                    "Do NOT board long-haul or war-conflicting flights — stay in Torn & combat-ready!"
+                )
+            rw_warn_title = (
+                f"Ranked War Travel Warning — All Flights Blocked ({rw_opponent})"
+                if all_flights_blocked_by_war
+                else f"Ranked War No-Fly Warning — Stay Ready vs. {rw_opponent}"
+            )
+            ok = self.send_embed(
+                alert_key="rw_no_fly",
+                title=rw_warn_title,
+                description="\n".join(warn_lines),
+                color=COLOR_WARNING,
+                urgent=False,
+                channel="travel",
+            )
+            if ok:
+                sent.append("rw_no_fly")
 
         # 8b. STANDARD: Zero-Waste Bars & Cooldowns (only while in Torn & Okay)
         has_drug = "drug" in cooldowns and cooldowns.get("drug") is not None
@@ -1698,43 +1869,41 @@ class DiscordNotifier:
                                 ),
                             }
 
-        # 11b. STANDARD: Excess Filled Blood Bags Ready to Sell (deduped via local_state, only in Torn, Finance channel)
-        if is_in_torn and not covered_blood_in_liquidation and excess_blood_report is not None:
-            should_send_blood = False
-            blood_reason = ""
-            if state_store is not None and hasattr(state_store, "should_alert_excess_blood_bags"):
-                should_send_blood, blood_reason = state_store.should_alert_excess_blood_bags(excess_blood_report)
-            else:
-                if not excess_blood_report.get("has_excess") or int(excess_blood_report.get("total_sellable_qty") or 0) <= 0:
-                    self._last_excess_blood_state = None
+        # 11b. STANDARD: Excess Filled Blood Bags Ready to Sell (hourly throttle, in Torn & Okay only, Finance channel)
+        if not covered_blood_in_liquidation and excess_blood_report is not None:
+            has_any_excess = bool(
+                excess_blood_report.get("has_excess")
+                and int(excess_blood_report.get("total_sellable_qty") or 0) > 0
+            )
+            if not has_any_excess:
+                if state_store is not None and hasattr(state_store, "clear_excess_blood_bags_alert_state"):
+                    state_store.clear_excess_blood_bags_alert_state()
                 else:
-                    curr_total = int(excess_blood_report.get("total_sellable_qty") or 0)
-                    curr_nm = {int(x) for x in (excess_blood_report.get("non_matching_item_ids") or [])}
-                    if self._last_excess_blood_state is None:
-                        should_send_blood, blood_reason = True, "initial_excess"
+                    self._last_excess_blood_alert_ts = None
+            elif in_torn_okay:
+                hourly_report = liquidation_advisor.filter_hourly_excess_blood_bags(excess_blood_report)
+                should_send_blood = False
+                blood_reason = ""
+                if state_store is not None and hasattr(state_store, "should_alert_excess_blood_bags"):
+                    should_send_blood, blood_reason = state_store.should_alert_excess_blood_bags(excess_blood_report)
+                elif hourly_report.get("has_excess"):
+                    now_wall = time.time()
+                    if (
+                        self._last_excess_blood_alert_ts is None
+                        or (now_wall - self._last_excess_blood_alert_ts) >= config.EXCESS_BLOOD_BAG_HOURLY_COOLDOWN_SECONDS
+                    ):
+                        should_send_blood, blood_reason = True, "hourly_excess"
+
+                if (
+                    should_send_blood
+                    and hourly_report.get("has_excess")
+                    and self.send_excess_blood_bags_alert(hourly_report, trigger_reason=blood_reason)
+                ):
+                    sent.append("excess_blood_bags")
+                    if state_store is not None and hasattr(state_store, "mark_excess_blood_bags_alerted"):
+                        state_store.mark_excess_blood_bags_alerted(hourly_report)
                     else:
-                        prev_nm = {int(x) for x in (self._last_excess_blood_state.get("non_matching_item_ids") or [])}
-                        prev_total = int(self._last_excess_blood_state.get("total_sellable_qty") or 0)
-                        if curr_nm - prev_nm:
-                            should_send_blood, blood_reason = True, "new_non_matching_type"
-                        elif (curr_total - prev_total) >= config.EXCESS_BLOOD_BAG_DELTA_THRESHOLD:
-                            should_send_blood, blood_reason = True, f"delta_+{curr_total - prev_total}"
-                        elif curr_total < prev_total or len(curr_nm) < len(prev_nm):
-                            self._last_excess_blood_state = {
-                                "total_sellable_qty": curr_total,
-                                "non_matching_item_ids": sorted(curr_nm),
-                            }
-            if should_send_blood and self.send_excess_blood_bags_alert(excess_blood_report, trigger_reason=blood_reason):
-                sent.append("excess_blood_bags")
-                if state_store is not None and hasattr(state_store, "mark_excess_blood_bags_alerted"):
-                    state_store.mark_excess_blood_bags_alerted(excess_blood_report)
-                else:
-                    self._last_excess_blood_state = {
-                        "total_sellable_qty": int(excess_blood_report.get("total_sellable_qty") or 0),
-                        "non_matching_item_ids": sorted(
-                            int(x) for x in (excess_blood_report.get("non_matching_item_ids") or [])
-                        ),
-                    }
+                        self._last_excess_blood_alert_ts = time.time()
 
         # 12. STANDARD: Complete Museum Sets Ready to Convert (12h cooldown, only in Torn & when Museum unlocked)
         if is_in_torn and museum_unlocked and ready_museum_sets is not None and ready_museum_sets.get("has_ready_sets"):

@@ -56,7 +56,7 @@ def _sample_profile(
             "stocks_value": 100_000_000,
             "city_bank": {"amount": 850_000_000, "until": 1_800_200_000, "time_left": bank_time_left, "is_matured": False},
         },
-        "cooldowns": {"medical": 10_000, "max_medical": 21_600, "drug": 1000, "booster": 0},
+        "cooldowns": {"medical": 21_600, "max_medical": 21_600, "drug": 1000, "booster": 0},
         "bars": {"life": {"current": 500, "maximum": 1000}, "energy": {"current": 50, "maximum": 100}, "nerve": {"current": 10, "maximum": 70}},
         "faction": {"ranked_war": {"suppress_long_haul": False}, "chain": {}},
         "organized_crime": {"active": False, "suppress_overseas_alerts": False},
