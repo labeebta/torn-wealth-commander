@@ -396,11 +396,13 @@ def recommend_smart_flights(
     rw_is_upcoming: bool | None = None,
     museum_unlocked: bool = True,
     has_bazaar: bool = True,
+    oc_is_planning: bool | None = None,
 ) -> dict[str, Any]:
     """Rank fresh overseas destinations (Museum Set Mode when unlocked, Direct Resale $/min when locked)."""
     method_label, roundtrip_table = _resolve_travel_roundtrip_table(travel_method)
     pt_price = int(points_market_price) if (points_market_price is not None and int(points_market_price) > 0) else None
-    exact_filtered = bool(oc_time_left_seconds is not None or rw_time_left_seconds is not None or rw_is_active)
+    eff_oc_time_left = None if oc_is_planning is False else oc_time_left_seconds
+    exact_filtered = bool(eff_oc_time_left is not None or rw_time_left_seconds is not None or rw_is_active)
     eff_rw_is_upcoming = (
         bool(rw_is_upcoming)
         if rw_is_upcoming is not None
@@ -434,7 +436,7 @@ def recommend_smart_flights(
             "excluded_long_haul": [],
             "oc_filtered_countries": [],
             "rw_filtered_countries": [],
-            "oc_time_left_seconds": oc_time_left_seconds,
+            "oc_time_left_seconds": eff_oc_time_left,
             "rw_time_left_seconds": rw_time_left_seconds,
             "rw_is_active": rw_is_active,
             "rw_is_upcoming": eff_rw_is_upcoming,
@@ -485,9 +487,9 @@ def recommend_smart_flights(
 
         is_excluded_explicit = country_code.lower() in excluded_set
         is_oc_conflict = (
-            oc_time_left_seconds is not None
+            eff_oc_time_left is not None
             and required_seconds is not None
-            and required_seconds >= float(oc_time_left_seconds)
+            and required_seconds >= float(eff_oc_time_left)
         )
         is_rw_conflict = (
             rw_time_left_seconds is not None
@@ -646,8 +648,8 @@ def recommend_smart_flights(
             )
 
     reason_parts: list[str] = []
-    if oc_filtered_countries and oc_time_left_seconds is not None:
-        oc_mins = max(1, int(round(float(oc_time_left_seconds) / 60.0)))
+    if oc_filtered_countries and eff_oc_time_left is not None:
+        oc_mins = max(1, int(round(float(eff_oc_time_left) / 60.0)))
         names = ", ".join(c["country_name"] for c in oc_filtered_countries)
         reason_parts.append(
             f"Filtered {len(oc_filtered_countries)} destination(s) conflicting with upcoming OC ({oc_mins}m left): {names}"
@@ -681,7 +683,7 @@ def recommend_smart_flights(
         "excluded_long_haul": excluded_long_haul,
         "oc_filtered_countries": oc_filtered_countries,
         "rw_filtered_countries": rw_filtered_countries,
-        "oc_time_left_seconds": oc_time_left_seconds,
+        "oc_time_left_seconds": eff_oc_time_left,
         "rw_time_left_seconds": rw_time_left_seconds,
         "rw_is_active": rw_is_active,
         "rw_is_upcoming": eff_rw_is_upcoming,

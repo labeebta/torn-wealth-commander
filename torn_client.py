@@ -251,6 +251,39 @@ def _extract_bank_interest_merits(perks: dict[str, Any] | None) -> int:
     return config.BANK_INTEREST_MERITS
 
 
+OC_COUNTDOWN_STATUSES: frozenset[str] = frozenset({"planning", "in progress", "ready"})
+OC_NON_COUNTDOWN_STATUSES: frozenset[str] = frozenset(
+    {"", "none", "recruiting", "completed", "successful", "failed", "failure", "expired"}
+)
+
+
+def is_oc_countdown_active(oc: dict[str, Any] | None) -> bool:
+    """Return True only when OC is actively counting down to execution (Planning/In Progress/Ready)."""
+    if not isinstance(oc, dict) or not oc:
+        return False
+    if oc.get("executed_at") is not None:
+        return False
+
+    raw_status = oc.get("status")
+    if raw_status is not None:
+        status_norm = str(raw_status).strip().lower()
+        if status_norm in OC_NON_COUNTDOWN_STATUSES:
+            return False
+        if status_norm in OC_COUNTDOWN_STATUSES:
+            if "is_countdown_active" in oc:
+                return bool(oc.get("is_countdown_active"))
+            if "is_planning" in oc:
+                return bool(oc.get("is_planning"))
+            return bool(oc.get("active", True))
+        return False
+
+    if "is_countdown_active" in oc:
+        return bool(oc.get("is_countdown_active"))
+    if "is_planning" in oc:
+        return bool(oc.get("is_planning"))
+    return bool(oc.get("active"))
+
+
 def parse_organized_crime(raw: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     """Parse Torn API v2 /v2/user/organizedcrime response into normalized countdown & alert flags."""
     current_ts = time.time() if now is None else now
@@ -262,6 +295,9 @@ def parse_organized_crime(raw: dict[str, Any], now: float | None = None) -> dict
         return {
             "ok": True,
             "active": False,
+            "is_planning": False,
+            "is_countdown_active": False,
+            "is_recruiting": False,
             "id": None,
             "name": None,
             "difficulty": None,
@@ -277,26 +313,41 @@ def parse_organized_crime(raw: dict[str, Any], now: float | None = None) -> dict
         }
 
     executed_at = oc.get("executed_at")
-    status = str(oc.get("status") or "")
-    active = executed_at is None and status not in ("Successful", "Failure", "Expired", "Completed")
+    status_clean = str(oc.get("status") or "").strip()
+    status_norm = status_clean.lower()
+    is_recruiting = executed_at is None and status_norm == "recruiting"
+    is_planning = executed_at is None and status_norm in OC_COUNTDOWN_STATUSES
+    is_countdown_active = is_planning
+    active = is_countdown_active
     ready_at = oc.get("ready_at")
-    time_left = max(0, int(int(ready_at) - current_ts)) if (active and ready_at is not None) else None
+    time_left = (
+        max(0, int(int(ready_at) - current_ts))
+        if (is_countdown_active and ready_at is not None)
+        else None
+    )
 
     return {
         "ok": True,
         "active": active,
+        "is_planning": is_planning,
+        "is_countdown_active": is_countdown_active,
+        "is_recruiting": is_recruiting,
         "id": oc.get("id"),
         "name": oc.get("name"),
         "difficulty": oc.get("difficulty"),
-        "status": status or None,
+        "status": status_clean or None,
         "ready_at": ready_at,
         "executed_at": executed_at,
         "expired_at": oc.get("expired_at"),
         "time_left": time_left,
-        "is_no_fly_window": bool(active and time_left is not None and time_left <= config.OC_NO_FLY_WARNING_SECONDS),
-        "is_imminent": bool(active and time_left is not None and time_left <= config.OC_IMMINENT_WARNING_SECONDS),
+        "is_no_fly_window": bool(
+            is_countdown_active and time_left is not None and time_left <= config.OC_NO_FLY_WARNING_SECONDS
+        ),
+        "is_imminent": bool(
+            is_countdown_active and time_left is not None and time_left <= config.OC_IMMINENT_WARNING_SECONDS
+        ),
         "suppress_overseas_alerts": bool(
-            active and time_left is not None and time_left <= config.OC_SUPPRESS_OVERSEAS_SECONDS
+            is_countdown_active and time_left is not None and time_left <= config.OC_SUPPRESS_OVERSEAS_SECONDS
         ),
         "error": None,
     }
@@ -815,6 +866,9 @@ class TornClient:
             return {
                 "ok": False,
                 "active": False,
+                "is_planning": False,
+                "is_countdown_active": False,
+                "is_recruiting": False,
                 "id": None,
                 "name": None,
                 "difficulty": None,

@@ -23,7 +23,7 @@ import liquidation_advisor
 import roi_advisor
 from discord_notifier import DiscordNotifier, _fmt_bar_warning_suffix, _fmt_curfew_suffix
 from local_state import LocalStateStore
-from torn_client import TornAPIError, TornClient, detect_travel_method
+from torn_client import TornAPIError, TornClient, detect_travel_method, is_oc_countdown_active
 from yata_client import YataClient, recommend_abroad_buy, recommend_smart_flights
 
 
@@ -372,7 +372,7 @@ def render_dashboard(
     edu = profile.get("education") or {}
     edu_str = "FINISHED!" if edu.get("is_finished") else _fmt_duration(edu.get("education_timeleft"))
 
-    if oc.get("active"):
+    if is_oc_countdown_active(oc):
         oc_eta = _fmt_duration(oc.get("time_left")) if oc.get("time_left") is not None else "Ready"
         oc_flags: list[str] = []
         if oc.get("is_imminent"):
@@ -383,6 +383,8 @@ def render_dashboard(
             oc_flags.append("FLIGHT ALERTS SUPPRESSED <=4h")
         flag_suffix = f" [{' | '.join(oc_flags)}]" if oc_flags else ""
         oc_line = f"{oc.get('name')} ({oc.get('status')}) | Ready in: {oc_eta}{flag_suffix}"
+    elif oc.get("is_recruiting") or str(oc.get("status") or "").strip().lower() == "recruiting":
+        oc_line = f"{oc.get('name') or 'Organized Crime'} ({oc.get('status') or 'Recruiting'}) | Waiting for slots — no flight block"
     elif oc.get("ok") is False:
         oc_line = f"Error — {oc.get('error')}"
     else:
@@ -468,7 +470,11 @@ def render_dashboard(
     if yata_data.get("ok"):
         fresh_cnt = len(yata_data.get("fresh_countries") or {})
         stale_cnt = len(yata_data.get("stale_countries") or [])
-        sup_note = " [SUPPRESSED: OC <= 4h]" if oc.get("suppress_overseas_alerts") else ""
+        sup_note = (
+            " [SUPPRESSED: OC <= 4h]"
+            if (is_oc_countdown_active(oc) and oc.get("suppress_overseas_alerts"))
+            else ""
+        )
         t_method = _detect_travel_method(profile)
         t_cap = _detect_travel_capacity(profile, t_method)
         mode_lbl = (flight_recommendation or {}).get("mode_label") or (
@@ -721,7 +727,8 @@ def run_cycle(
             market_data["roi_report"] = roi_report
 
         oc_obj = profile.get("organized_crime") or {}
-        oc_time_left = oc_obj.get("time_left") if oc_obj.get("active") else None
+        oc_countdown = is_oc_countdown_active(oc_obj)
+        oc_time_left = oc_obj.get("time_left") if oc_countdown else None
         rw_obj = (profile.get("faction") or {}).get("ranked_war") or {}
         rw_state = str(rw_obj.get("state") or "")
         rw_is_active = bool(rw_obj.get("rw_is_active")) or rw_state == "active"
@@ -752,6 +759,7 @@ def run_cycle(
             rw_is_upcoming=rw_is_upcoming,
             museum_unlocked=museum_unlocked,
             has_bazaar=allow_bazaar,
+            oc_is_planning=oc_countdown,
         )
         ready_museum_sets = (
             arbitrage.calculate_ready_museum_sets(

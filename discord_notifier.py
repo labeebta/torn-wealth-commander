@@ -11,6 +11,7 @@ import requests
 
 import config
 import liquidation_advisor
+import torn_client
 import yata_client
 
 COLOR_URGENT = 0xE74C3C      # Red
@@ -394,9 +395,11 @@ class DiscordNotifier:
                 }
             )
             oc = profile.get("organized_crime") or {}
-            if oc.get("active"):
+            if torn_client.is_oc_countdown_active(oc):
                 eta_str = _fmt_duration(oc["time_left"]) if oc.get("time_left") is not None else "Ready"
                 oc_val = f"{oc.get('name')} ({oc.get('status')}) — {eta_str}"
+            elif oc.get("is_recruiting") or str(oc.get("status") or "").strip().lower() == "recruiting":
+                oc_val = f"{oc.get('name') or 'Organized Crime'} ({oc.get('status') or 'Recruiting'}) — Waiting for slots"
             else:
                 oc_val = "None active"
             fields.append({"name": "Organized Crime", "value": oc_val, "inline": True})
@@ -1362,11 +1365,13 @@ class DiscordNotifier:
                         sent_bank_tags.add("24h")
                         sent.append("bank_headsup_24h")
 
-        # 4. URGENT: Organized Crime Imminent (<= 30m) or No-Fly Warning (<= 3h)
-        if oc.get("active") and oc.get("time_left") is not None:
-            oc_eta = _fmt_duration(int(oc["time_left"]))
+        # 4. URGENT: Organized Crime Imminent (<= 30m) or No-Fly Warning (<= 3h) — Planning/countdown only
+        oc_countdown_active = torn_client.is_oc_countdown_active(oc)
+        if oc_countdown_active and oc.get("time_left") is not None:
+            oc_time_left_val = int(oc["time_left"])
+            oc_eta = _fmt_duration(oc_time_left_val)
             oc_name = oc.get("name") or "Organized Crime"
-            if oc.get("is_imminent"):
+            if bool(oc.get("is_imminent")) or oc_time_left_val <= config.OC_IMMINENT_WARNING_SECONDS:
                 ok = self.send_embed(
                     alert_key="oc_imminent",
                     title=f"URGENT: OC Imminent ({oc_eta}) — {oc_name}",
@@ -1380,7 +1385,7 @@ class DiscordNotifier:
                 )
                 if ok:
                     sent.append("oc_imminent")
-            elif oc.get("is_no_fly_window"):
+            elif bool(oc.get("is_no_fly_window")) or oc_time_left_val <= config.OC_NO_FLY_WARNING_SECONDS:
                 ok = self.send_embed(
                     alert_key="oc_no_fly",
                     title=f"URGENT: OC No-Fly Warning ({oc_eta}) — {oc_name}",
@@ -1662,7 +1667,8 @@ class DiscordNotifier:
         smart_flight_sent = False
         all_flights_blocked_by_war = False
         effective_rec_for_war: dict[str, Any] | None = None
-        if in_torn_okay and (has_exact_filter or not oc.get("suppress_overseas_alerts")):
+        oc_suppresses_flights = bool(oc_countdown_active and oc.get("suppress_overseas_alerts"))
+        if in_torn_okay and (has_exact_filter or not oc_suppresses_flights):
             if flight_recommendation is not None:
                 effective_rec = dict(flight_recommendation)
                 if rw_is_active or (rw_suppress and not effective_rec.get("rw_long_haul_suppressed") and not has_exact_filter):

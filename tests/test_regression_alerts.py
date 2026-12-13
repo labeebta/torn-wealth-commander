@@ -363,7 +363,7 @@ class RegressionAlertsTests(unittest.TestCase):
 
         # 1. Fires at 75% life with empty_blood_bags > 0 and lowercase "okay", showing USER_BLOOD_TYPE price
         dn1, sess1 = _make_notifier()
-        with patch("config.USER_BLOOD_TYPE", "O+"):
+        with patch("config.USER_BLOOD_TYPE", "O+"), patch("config.BLOOD_DRAW_MIN_LIFE_PCT", 50):
             sent = dn1.evaluate_and_notify(
                 _base_profile(status_state="okay", life_curr=750, life_max=1000, med_cd=0),
                 arb,
@@ -380,7 +380,7 @@ class RegressionAlertsTests(unittest.TestCase):
 
         # 2. Falls back to best_bag when USER_BLOOD_TYPE is unset
         dn2, sess2 = _make_notifier()
-        with patch("config.USER_BLOOD_TYPE", ""):
+        with patch("config.USER_BLOOD_TYPE", ""), patch("config.BLOOD_DRAW_MIN_LIFE_PCT", 50):
             sent_unset = dn2.evaluate_and_notify(
                 _base_profile(life_curr=750, life_max=1000, med_cd=0),
                 arb,
@@ -392,27 +392,29 @@ class RegressionAlertsTests(unittest.TestCase):
 
         # 3. Suppressed at 40% life (< 50%)
         dn3, _ = _make_notifier()
-        self.assertNotIn(
-            "med_cooldown_zero",
-            dn3.evaluate_and_notify(
-                _base_profile(life_curr=400, life_max=1000, med_cd=0),
-                arb,
-                yata_empty,
-                bag_state={"empty_blood_bags": 10},
-            ),
-        )
+        with patch("config.BLOOD_DRAW_MIN_LIFE_PCT", 50):
+            self.assertNotIn(
+                "med_cooldown_zero",
+                dn3.evaluate_and_notify(
+                    _base_profile(life_curr=400, life_max=1000, med_cd=0),
+                    arb,
+                    yata_empty,
+                    bag_state={"empty_blood_bags": 25},
+                ),
+            )
 
         # 4. Suppressed when empty_blood_bags == 0
         dn4, _ = _make_notifier()
-        self.assertNotIn(
-            "med_cooldown_zero",
-            dn4.evaluate_and_notify(
-                _base_profile(life_curr=1000, life_max=1000, med_cd=0),
-                arb,
-                yata_empty,
-                bag_state={"empty_blood_bags": 0},
-            ),
-        )
+        with patch("config.BLOOD_DRAW_MIN_LIFE_PCT", 50):
+            self.assertNotIn(
+                "med_cooldown_zero",
+                dn4.evaluate_and_notify(
+                    _base_profile(life_curr=1000, life_max=1000, med_cd=0),
+                    arb,
+                    yata_empty,
+                    bag_state={"empty_blood_bags": 0},
+                ),
+            )
 
     def test_excess_blood_bag_ids_hourly_throttle_thresholds_and_prices(self) -> None:
         # Exact Torn ID mapping check
@@ -625,6 +627,211 @@ class RegressionAlertsTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Unexpected error: boom-regression", err_buf.getvalue())
         self.assertIn("Traceback (most recent call last):", err_buf.getvalue())
+
+    def test_oc_recruiting_vs_planning_alerts_flights_and_dashboard(self) -> None:
+        now_ts = 1_800_000_000
+
+        # 1. Recruiting OC (both ready_at=None and ready_at=now -> time_left=0 in raw API)
+        for ready_at in (None, now_ts):
+            parsed_rec = torn_client.parse_organized_crime(
+                {
+                    "organizedCrime": {
+                        "id": 9001,
+                        "name": "Sneaky Git Grab",
+                        "difficulty": 5,
+                        "status": " recruiting ",
+                        "executed_at": None,
+                        "ready_at": ready_at,
+                    }
+                },
+                now=now_ts,
+            )
+            self.assertTrue(parsed_rec["ok"])
+            self.assertFalse(parsed_rec["active"])
+            self.assertFalse(parsed_rec["is_planning"])
+            self.assertFalse(parsed_rec["is_countdown_active"])
+            self.assertTrue(parsed_rec["is_recruiting"])
+            self.assertEqual(parsed_rec["name"], "Sneaky Git Grab")
+            self.assertEqual(parsed_rec["status"], "recruiting")
+            self.assertIsNone(parsed_rec["time_left"])
+            self.assertFalse(parsed_rec["is_imminent"])
+            self.assertFalse(parsed_rec["is_no_fly_window"])
+            self.assertFalse(parsed_rec["suppress_overseas_alerts"])
+
+        # Non-countdown statuses (Completed, Successful, Failed, Expired, blank) must also be inactive
+        for non_cd_status in ("Completed", "Successful", "Failed", "Failure", "Expired", "", None):
+            parsed_other = torn_client.parse_organized_crime(
+                {
+                    "organizedCrime": {
+                        "id": 9002,
+                        "name": "Done Job",
+                        "status": non_cd_status,
+                        "executed_at": None,
+                        "ready_at": now_ts,
+                    }
+                },
+                now=now_ts,
+            )
+            self.assertFalse(parsed_other["active"])
+            self.assertFalse(parsed_other["is_planning"])
+            self.assertFalse(parsed_other["is_countdown_active"])
+            self.assertFalse(parsed_other["is_imminent"])
+            self.assertFalse(parsed_other["is_no_fly_window"])
+
+        # 2. Even if an upstream dict passes status='Recruiting' and time_left=0 (+ legacy flags set),
+        #    Discord alerts, Smart Flights, and CLI dashboard must NOT treat it as active/imminent/suppressed
+        recruiting_oc_evil = {
+            "ok": True,
+            "active": True,
+            "is_planning": False,
+            "is_recruiting": True,
+            "name": "Sneaky Git Grab",
+            "status": "Recruiting",
+            "time_left": 0,
+            "is_imminent": True,
+            "is_no_fly_window": True,
+            "suppress_overseas_alerts": True,
+        }
+        yata_multi = yata_client.YataClient().parse_payload(
+            {
+                "stocks": {
+                    "mex": {
+                        "update": now_ts - 30,
+                        "stocks": [{"id": 258, "name": "Jaguar Plushie", "quantity": 500, "cost": 10_000}],
+                    },
+                    "chi": {
+                        "update": now_ts - 30,
+                        "stocks": [{"id": 274, "name": "Panda Plushie", "quantity": 500, "cost": 400}],
+                    },
+                }
+            },
+            now=now_ts,
+        )
+        rec_when_recruiting = yata_client.recommend_smart_flights(
+            yata_multi,
+            owned_counts={258: 0, 274: 0},
+            points_market_price=35_000,
+            travel_method="Standard",
+            oc_time_left_seconds=0,
+            oc_is_planning=torn_client.is_oc_countdown_active(recruiting_oc_evil),
+        )
+        self.assertIsNotNone(rec_when_recruiting["top_pick"])
+        self.assertEqual(rec_when_recruiting["oc_filtered_countries"], [])
+        self.assertIn("chi", [r["country_code"] for r in rec_when_recruiting["recommendations"]])
+
+        prof_recruiting = _base_profile()
+        prof_recruiting["organized_crime"] = recruiting_oc_evil
+        dn_rec, sess_rec = _make_notifier()
+        sent_rec = dn_rec.evaluate_and_notify(
+            prof_recruiting,
+            {"sets": {}, "blood_bags": {}},
+            yata_multi,
+            flight_recommendation=rec_when_recruiting,
+        )
+        self.assertNotIn("oc_imminent", sent_rec)
+        self.assertNotIn("oc_no_fly", sent_rec)
+        self.assertIn("overseas_stock", sent_rec)
+        self.assertEqual(sess_rec.post.call_args.args[0], "https://discord.invalid/travel")
+
+        dash_buf = io.StringIO()
+        with redirect_stdout(dash_buf):
+            main.render_dashboard(
+                profile=prof_recruiting,
+                market_data={"items": {}, "errors": {}},
+                arbitrage_data={"sets": {}, "blood_bags": {}},
+                yata_data=yata_multi,
+                bag_state={"empty_blood_bags": 25, "low_stock": False},
+                alerts_sent=sent_rec,
+                rate_count=3,
+                cycle_num=1,
+                cycle_mode="USER+MARKET",
+                next_user_poll=120,
+                next_market_in=600,
+                flight_recommendation=rec_when_recruiting,
+            )
+        dash_out = dash_buf.getvalue()
+        self.assertIn("Sneaky Git Grab (Recruiting) | Waiting for slots — no flight block", dash_out)
+        self.assertNotIn("IMMINENT <=30m", dash_out)
+        self.assertNotIn("[SUPPRESSED: OC <= 4h]", dash_out)
+
+        # 3. Planning OC with time_left=1200 (20m) STILL triggers oc_imminent and filters conflicting flights
+        oc_plan_20m = torn_client.parse_organized_crime(
+            {
+                "organizedCrime": {
+                    "id": 9003,
+                    "name": "Plucking the Lotus Petal",
+                    "status": "Planning",
+                    "executed_at": None,
+                    "ready_at": now_ts + 1200,
+                }
+            },
+            now=now_ts,
+        )
+        self.assertTrue(oc_plan_20m["is_planning"])
+        self.assertTrue(oc_plan_20m["is_imminent"])
+        rec_20m = yata_client.recommend_smart_flights(
+            yata_multi,
+            owned_counts={258: 0, 274: 0},
+            points_market_price=35_000,
+            travel_method="Standard",
+            oc_time_left_seconds=oc_plan_20m["time_left"],
+            oc_is_planning=torn_client.is_oc_countdown_active(oc_plan_20m),
+        )
+        self.assertIsNone(rec_20m["top_pick"])
+        self.assertEqual({c["country_code"] for c in rec_20m["oc_filtered_countries"]}, {"mex", "chi"})
+
+        prof_20m = _base_profile()
+        prof_20m["organized_crime"] = oc_plan_20m
+        dn_20m, _ = _make_notifier()
+        sent_20m = dn_20m.evaluate_and_notify(
+            prof_20m,
+            {"sets": {}, "blood_bags": {}},
+            yata_multi,
+            flight_recommendation=rec_20m,
+        )
+        self.assertIn("oc_imminent", sent_20m)
+        self.assertNotIn("overseas_stock", sent_20m)
+
+        # 4. Planning OC with time_left=7200 (2h) STILL triggers oc_no_fly and filters long conflicting flights
+        oc_plan_2h = torn_client.parse_organized_crime(
+            {
+                "organizedCrime": {
+                    "id": 9004,
+                    "name": "Plucking the Lotus Petal",
+                    "status": "Planning",
+                    "executed_at": None,
+                    "ready_at": now_ts + 7200,
+                }
+            },
+            now=now_ts,
+        )
+        self.assertTrue(oc_plan_2h["is_planning"])
+        self.assertTrue(oc_plan_2h["is_no_fly_window"])
+        self.assertFalse(oc_plan_2h["is_imminent"])
+        rec_2h = yata_client.recommend_smart_flights(
+            yata_multi,
+            owned_counts={258: 0, 274: 0},
+            points_market_price=35_000,
+            travel_method="Standard",
+            oc_time_left_seconds=oc_plan_2h["time_left"],
+            oc_is_planning=torn_client.is_oc_countdown_active(oc_plan_2h),
+        )
+        # Standard Mexico roundtrip is 48m + 15m buffer = 63m < 120m (allowed); China 458m (filtered)
+        self.assertEqual([r["country_code"] for r in rec_2h["recommendations"]], ["mex"])
+        self.assertEqual([c["country_code"] for c in rec_2h["oc_filtered_countries"]], ["chi"])
+
+        prof_2h = _base_profile()
+        prof_2h["organized_crime"] = oc_plan_2h
+        dn_2h, _ = _make_notifier()
+        sent_2h = dn_2h.evaluate_and_notify(
+            prof_2h,
+            {"sets": {}, "blood_bags": {}},
+            yata_multi,
+            flight_recommendation=rec_2h,
+        )
+        self.assertIn("oc_no_fly", sent_2h)
+        self.assertNotIn("oc_imminent", sent_2h)
+        self.assertIn("overseas_stock", sent_2h)
 
 
 if __name__ == "__main__":
